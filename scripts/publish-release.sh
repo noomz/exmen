@@ -24,7 +24,9 @@ if [ "$BACKEND" = github ]; then
   [ "$SPARKLE_ACCOUNT" = exmen-test ] && fail 'test Sparkle account cannot publish to GitHub'
 fi
 
-PUBLISH_SIG_LINE="$("$SIGN_UPDATE" --account "$SPARKLE_ACCOUNT" "$DMG")"
+if ! PUBLISH_SIG_LINE="$("$SIGN_UPDATE" --account "$SPARKLE_ACCOUNT" "$DMG")"; then
+  fail "sign_update failed: ${PUBLISH_SIG_LINE:-no output}"
+fi
 export PUBLISH_SIG_LINE
 
 args=(python3 scripts/publish_release.py
