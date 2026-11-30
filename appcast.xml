@@ -6,6 +6,14 @@
         <description>Exmen update feed</description>
         <language>en</language>
         <item>
+            <title>Version 1.3.1</title>
+            <pubDate>Mon, 30 Nov 2026 11:51:43 GMT</pubDate>
+            <sparkle:version>9</sparkle:version>
+            <sparkle:shortVersionString>1.3.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/noomz/exmen/releases/download/v1.3.1/Exmen-1.3.1.dmg" sparkle:edSignature="c+2mnaW0pMTrDGkJ19EtJ8gTVy2CbsWOpDQmvYhEL5UGEcxDbSMuXaXNRIxS+zaES07YOCek1MltDDp6/07DAg==" length="4062861" type="application/octet-stream" />
+        </item>
+        <item>
             <title>Version 1.3.0</title>
             <pubDate>Sun, 01 Nov 2026 09:18:34 GMT</pubDate>
             <sparkle:version>8</sparkle:version>
