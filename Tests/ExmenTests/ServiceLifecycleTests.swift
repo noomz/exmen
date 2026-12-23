@@ -392,6 +392,50 @@ final class ServiceLifecycleTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: file))
     }
 
+    func testServiceThatCannotBeRecordedIsNotLeftRunning() async throws {
+        let dir = try makePIDDirectory()
+        let manager = ServiceManager(pidDirectory: dir)
+        manager.register([sleeper(autoStart: true)])
+        chmod(dir, 0o500)
+        defer { chmod(dir, 0o700) }
+
+        manager.startAutoStartServices()
+
+        let stopped = await waitForState(manager.services[0], timeout: 20) { $0 == .stopped }
+        XCTAssertTrue(stopped)
+        XCTAssertNotNil(manager.services[0].recordProblem)
+    }
+
+    func testSecondCopyRemembersItsOwnKeepAliveServiceOnQuit() throws {
+        let dir = try makePIDDirectory()
+        let first = ServiceManager(pidDirectory: dir)
+        first.register([])
+        let second = ServiceManager(pidDirectory: dir)
+        second.register([sleeper()])
+        second.start(second.services[0])
+        defer { second.services[0].stop() }
+        XCTAssertEqual(try records(in: dir), [])
+
+        second.handleAppWillTerminate()
+
+        XCTAssertEqual(try records(in: dir).count, 1)
+    }
+
+    // Possible after going back to an older version for a while.
+    func testOlderVersionFileAboutAnotherProcessIsKept() async throws {
+        let dir = try makePIDDirectory()
+        let original = try await leaveRunning(sleeper(), in: dir)
+        defer { original.stop() }
+        let other = try spawn()
+        try "\(other.processIdentifier)".write(toFile: dir + "/Test Service.pid", atomically: true, encoding: .utf8)
+
+        let manager = ServiceManager(pidDirectory: dir)
+        manager.register([sleeper()])
+
+        XCTAssertEqual(manager.services[0].pid, original.pid)
+        XCTAssertTrue(try records(in: dir).contains("Test Service.pid"))
+    }
+
     func testSecondCopyLeavesProcessesOfTheFirstAlone() throws {
         let dir = try makePIDDirectory()
         let first = ServiceManager(pidDirectory: dir)

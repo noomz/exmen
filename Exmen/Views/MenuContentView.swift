@@ -34,7 +34,7 @@ struct MenuContentView: View {
         }
         for service in serviceManager.services {
             guard let problem = service.recordProblem else { continue }
-            warnings.append("\(service.action.name) may already be running outside Exmen: \(problem)")
+            warnings.append("Exmen cannot keep track of \(service.action.name), so it is not started automatically: \(problem)")
         }
         return warnings
     }

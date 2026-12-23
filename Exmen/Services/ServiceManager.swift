@@ -55,6 +55,8 @@ class ServiceManager: ObservableObject {
     /// Running services whose config was NOT deleted are preserved.
     /// New services are added. Deleted services are removed (stopped first if running).
     func register(_ actions: [Action]) {
+        _ = lockProblem // take the lock now, even without any service yet
+
         // Names identify services everywhere (reloads, CLI, PID files), so a
         // second service with the same name could not be managed once running.
         var seenNames = Set<String>()
@@ -162,9 +164,12 @@ class ServiceManager: ObservableObject {
             guard let config = service.action.serviceConfig else { continue }
 
             if config.resolvedKeepAlive {
-                // Do NOT terminate — let the process keep running. Its
-                // record was written at start; try again if that failed.
-                recordPID(of: service)
+                // Do NOT terminate — let the process keep running. Its record
+                // was written at start, except by a second copy of Exmen, which
+                // must not replace one of the first.
+                if lockProblem == nil || !FileManager.default.fileExists(atPath: recordPath(name: service.action.name)) {
+                    writeRecord(of: service)
+                }
             } else {
                 // Off the record first: relaunching at once, as an update does,
                 // must not adopt the process while it is still shutting down.
@@ -223,6 +228,9 @@ class ServiceManager: ObservableObject {
             // Its process may still be running
             && service.recordProblem == nil {
             start(service)
+            // Unrecorded, it could survive a crash unnoticed and be started
+            // again next time. The menu shows the problem.
+            if service.recordProblem != nil { stop(service) }
         }
     }
 
@@ -256,7 +264,7 @@ class ServiceManager: ObservableObject {
             legacy = (files.first { $0 == name } ?? files.first { Self.identity($0) == Self.identity(name) })
                 .map { (pidDirectory as NSString).appendingPathComponent($0) }
         } catch {
-            service.recordProblem = "cannot list \(pidDirectory): \(error.localizedDescription)"
+            setRecordProblem("cannot list \(pidDirectory): \(error.localizedDescription)", of: service)
             return
         }
 
@@ -267,7 +275,7 @@ class ServiceManager: ObservableObject {
         case .gone:
             return
         case .unknown(let problem):
-            service.recordProblem = problem
+            setRecordProblem(problem, of: service)
         case .running(let pid):
             service.pid = pid // also writes the current record
             service.state = .running
@@ -277,8 +285,11 @@ class ServiceManager: ObservableObject {
             // processTerminated when the process exits.
             service.startLivenessMonitor()
 
-            // Only once the new record is known to describe the same process
-            if let legacy, case .running(pid) = recordedProcess(atPath: current) {
+            // Only once the new record is known to describe the same process,
+            // and not if the old one is about some other process.
+            if let legacy,
+               case .running(pid) = recordedProcess(atPath: legacy),
+               case .running(pid) = recordedProcess(atPath: current) {
                 removeRecord(atPath: legacy)
             }
         }
@@ -289,22 +300,34 @@ class ServiceManager: ObservableObject {
     /// process may survive a crash of Exmen.
     private func recordPID(of service: ManagedService) {
         guard lockProblem == nil else { return }
-        let path = recordPath(name: service.action.name)
-
-        guard // Only a real PID: 0 and negatives address process groups in kill(2).
-              let pid = service.pid, pid > 0,
-              // As observed when the PID was set. Asking again could describe a
-              // stranger that has since been given the same PID.
-              let start = service.processStart else {
-            if service.recordProblem == nil { removeRecord(atPath: path) }
-            return
+        if service.pid != nil {
+            writeRecord(of: service)
+        } else if service.recordProblem == nil {
+            removeRecord(atPath: recordPath(name: service.action.name))
         }
+    }
+
+    private func writeRecord(of service: ManagedService) {
+        // Only a real PID: 0 and negatives address process groups in kill(2).
+        guard let pid = service.pid, pid > 0 else { return }
+        // As observed when the PID was set. Asking again could describe a
+        // stranger that has since been given the same PID.
+        guard let start = service.processStart else {
+            return setRecordProblem("cannot inspect process \(pid)", of: service)
+        }
+        let path = recordPath(name: service.action.name)
         do {
             try "\(pid)\n\(start.tv_sec)\n\(start.tv_usec)".write(toFile: path, atomically: true, encoding: .utf8)
-            service.recordProblem = nil
+            setRecordProblem(nil, of: service)
         } catch {
-            service.recordProblem = "cannot write \(path): \(error.localizedDescription)"
+            setRecordProblem("cannot write \(path): \(error.localizedDescription)", of: service)
         }
+    }
+
+    private func setRecordProblem(_ problem: String?, of service: ManagedService) {
+        guard service.recordProblem != problem else { return }
+        objectWillChange.send() // the menu's warnings observe the manager
+        service.recordProblem = problem
     }
 
     private func recordFiles() throws -> [String] {
@@ -328,7 +351,10 @@ class ServiceManager: ObservableObject {
               let pid = Int32(exactly: fields[0]), pid > 0 else {
             return .unknown("cannot make sense of \(path)")
         }
-        guard kill(pid, 0) == 0, let start = Self.processStartTime(pid) else { return .gone }
+        guard let start = Self.processStartTime(pid) else {
+            // Gone only if the system says so, not if it refuses to tell
+            return kill(pid, 0) != 0 && errno == ESRCH ? .gone : .unknown("cannot inspect process \(pid)")
+        }
 
         let isSameProcess: Bool
         if isLegacy {
