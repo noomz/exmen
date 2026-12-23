@@ -38,7 +38,7 @@ class ServiceManager: ObservableObject {
 
     /// What makes two service names the same service. The CLI ignores case, so
     /// everything else has to as well.
-    private static func identity(_ name: String) -> String {
+    static func identity(_ name: String) -> String {
         name.lowercased()
     }
 
@@ -86,6 +86,7 @@ class ServiceManager: ObservableObject {
                     guard let self, let service else { return }
                     self.recordPID(of: service)
                 }
+                adoptSurvivingProcess(for: service)
                 updated.append(service)
             }
         }
@@ -93,6 +94,9 @@ class ServiceManager: ObservableObject {
         // Remaining entries in existingByName were deleted from config
         for removed in existingByName.values {
             if removed.state.isActive {
+                // Dropped first, so that re-adding the config right away does
+                // not adopt the process while it is still shutting down.
+                try? FileManager.default.removeItem(atPath: recordPath(name: removed.action.name))
                 removed.stop()
             }
         }
@@ -149,8 +153,8 @@ class ServiceManager: ObservableObject {
             guard let config = service.action.serviceConfig else { continue }
 
             if config.resolvedKeepAlive {
-                // Do NOT terminate — let the process keep running. Its PID
-                // file was written at start, so a crash of Exmen is covered too.
+                // Do NOT terminate — let the process keep running. Its
+                // record was written at start, so a crash of Exmen is covered too.
                 recordPID(of: service)
             } else {
                 // Graceful termination
@@ -159,40 +163,21 @@ class ServiceManager: ObservableObject {
         }
     }
 
-    /// Call at app launch to reconnect to any still-running keep_alive services.
-    func reconnectKeepAliveServices() {
-        guard let files = try? FileManager.default.contentsOfDirectory(atPath: pidDirectory) else { return }
-
-        for file in files where file.hasSuffix(".pid") {
-            // Compared lowercased: Exmen <= 1.3.2 kept the case of the name.
-            // A file without a service may belong to a config that comes back.
-            guard let service = services.first(where: {
-                Self.pidFileName(for: $0.action.name) == file.lowercased()
-            }) else { continue }
-
+    /// Call at app launch: forget processes that are gone, including those of
+    /// services no longer in the config. Records of live ones are kept, because
+    /// their config may come back.
+    func removeDeadProcessRecords() {
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: pidDirectory)) ?? []
+        for file in files where file.hasSuffix(Self.recordSuffix) || file.hasSuffix(Self.legacySuffix) {
             let path = (pidDirectory as NSString).appendingPathComponent(file)
-            let recorded = readPIDFile(atPath: path)
-            // Adopting the process below writes a current file.
-            try? FileManager.default.removeItem(atPath: path)
-
-            // Alive, and the same process we recorded: macOS reuses PIDs, and
-            // adopting a stranger would let Stop kill it. Files written by
-            // Exmen <= 1.3.2 have no start time and are trusted on PID alone.
-            guard let (pid, startTime) = recorded, kill(pid, 0) == 0,
-                  startTime == nil || startTime == Self.processStartTime(pid) else { continue }
-
-            service.pid = pid
-            service.state = .running
-            service.startedAt = Date() // approximate; real start time not persisted
-            // terminalView is nil — output unavailable until restart.
-            // Start liveness monitor since there is no PTY delegate
-            // to deliver processTerminated when the process exits.
-            service.startLivenessMonitor()
+            if livePID(recordedAt: path) == nil {
+                try? FileManager.default.removeItem(atPath: path)
+            }
         }
     }
 
-    /// Call once at app launch, after `reconnectKeepAliveServices()`, so a
-    /// keep_alive service that survived the last quit is not started twice.
+    /// Call once at app launch, after services are registered. Registering
+    /// adopts processes that survived the last quit, so none is started twice.
     /// Not called on config reload: a service the user stopped stays stopped.
     func startAutoStartServices() {
         for service in services
@@ -201,58 +186,89 @@ class ServiceManager: ObservableObject {
         }
     }
 
-    // MARK: - PID file helpers
+    // MARK: - Process records
 
-    /// Make the PID file match the service: present while a keep_alive process
+    /// Records hold the PID and start time of a running keep_alive process.
+    private static let recordSuffix = ".process"
+
+    /// Exmen <= 1.3.2 wrote only the PID, on quit, to "<name verbatim>.pid".
+    /// Read for migration, never written.
+    private static let legacySuffix = ".pid"
+
+    /// Reconnect a newly registered service to its process, if one survived an
+    /// earlier quit or crash of Exmen.
+    private func adoptSurvivingProcess(for service: ManagedService) {
+        let name = service.action.name
+        let current = recordPath(name: name)
+        let legacy = name.contains("/") ? nil : (pidDirectory as NSString).appendingPathComponent(name + Self.legacySuffix)
+        guard let pid = livePID(recordedAt: current) ?? legacy.flatMap(livePID(recordedAt:)) else { return }
+
+        service.pid = pid // also writes the current record
+        service.state = .running
+        service.startedAt = Date() // approximate; real start time not persisted
+        // terminalView is nil — output unavailable until restart. Start the
+        // liveness monitor since there is no PTY delegate to deliver
+        // processTerminated when the process exits.
+        service.startLivenessMonitor()
+
+        if let legacy, FileManager.default.fileExists(atPath: current) {
+            try? FileManager.default.removeItem(atPath: legacy)
+        }
+    }
+
+    /// Make the record match the service: present while a keep_alive process
     /// runs, absent otherwise.
     private func recordPID(of service: ManagedService) {
-        let path = pidFilePath(name: service.action.name)
         // A service removed from config can exit after a new one took its name.
         let identity = Self.identity(service.action.name)
         guard !services.contains(where: { $0 !== service && Self.identity($0.action.name) == identity }) else { return }
 
+        let path = recordPath(name: service.action.name)
         guard service.action.serviceConfig?.resolvedKeepAlive == true,
               // Only a real PID: 0 and negatives address process groups in kill(2).
               let pid = service.pid, pid > 0,
-              let startTime = Self.processStartTime(pid) else {
+              let start = Self.processStartTime(pid) else {
             try? FileManager.default.removeItem(atPath: path)
             return
         }
         try? FileManager.default.createDirectory(atPath: pidDirectory, withIntermediateDirectories: true)
-        try? "\(pid)\n\(startTime)".write(toFile: path, atomically: true, encoding: .utf8)
+        try? "\(pid)\n\(start.tv_sec)\n\(start.tv_usec)".write(toFile: path, atomically: true, encoding: .utf8)
     }
 
-    private func readPIDFile(atPath path: String) -> (pid: Int32, startTime: String?)? {
+    /// The recorded PID, if it still belongs to the process that was recorded.
+    /// macOS reuses PIDs, and adopting a stranger would let Stop kill it.
+    private func livePID(recordedAt path: String) -> Int32? {
         guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-        let lines = content.split(whereSeparator: \.isNewline)
+        let fields = content.split(whereSeparator: \.isNewline).compactMap { Int($0) }
         // Reject 0 and negatives: both address process groups in kill(2).
-        guard let first = lines.first, let pid = Int32(first), pid > 0 else { return nil }
-        return (pid, lines.count > 1 ? String(lines[1]) : nil)
-    }
+        guard let first = fields.first, let pid = Int32(exactly: first), pid > 0,
+              kill(pid, 0) == 0, let start = Self.processStartTime(pid) else { return nil }
 
-    private func pidFilePath(name: String) -> String {
-        (pidDirectory as NSString).appendingPathComponent(Self.pidFileName(for: name))
+        if path.hasSuffix(Self.legacySuffix) {
+            // No start time in there, but the process must predate the file.
+            let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+            guard let written = attributes?[.modificationDate] as? Date else { return nil }
+            return TimeInterval(start.tv_sec) <= written.timeIntervalSince1970 ? pid : nil
+        }
+        return fields == [first, start.tv_sec, Int(start.tv_usec)] ? pid : nil
     }
 
     /// Names are free text, so escape what would make one a path ("API/Dev",
     /// "../x"), and "%" so that no two names share a file.
-    private static func pidFileName(for name: String) -> String {
-        // Everything else, "·" included, stays as is to match files written by
-        // Exmen <= 1.3.2. Lowercase hex, because names are compared lowercased.
-        identity(name)
+    private func recordPath(name: String) -> String {
+        let file = Self.identity(name)
             .replacingOccurrences(of: "%", with: "%25")
             .replacingOccurrences(of: "/", with: "%2f")
             .replacingOccurrences(of: "\0", with: "%00")
-            + ".pid"
+        return (pidDirectory as NSString).appendingPathComponent(file + Self.recordSuffix)
     }
 
     /// Kernel start time of a process; with the PID it identifies one process.
-    private static func processStartTime(_ pid: Int32) -> String? {
+    private static func processStartTime(_ pid: Int32) -> timeval? {
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride
         var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
         guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0, size > 0 else { return nil }
-        let start = info.kp_proc.p_un.__p_starttime
-        return "\(start.tv_sec).\(start.tv_usec)"
+        return info.kp_proc.p_un.__p_starttime
     }
 }
