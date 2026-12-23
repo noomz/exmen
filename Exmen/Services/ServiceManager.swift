@@ -315,8 +315,18 @@ class ServiceManager: ObservableObject {
         }
         let path = recordPath(name: service.action.name)
         do {
-            try Data("\(pid)\n\(start.tv_sec)\n\(start.tv_usec)".utf8)
-                .write(to: URL(fileURLWithPath: path), options: replacing ? .atomic : .withoutOverwriting)
+            let record = "\(pid)\n\(start.tv_sec)\n\(start.tv_usec)"
+            if replacing {
+                try record.write(toFile: path, atomically: true, encoding: .utf8)
+            } else {
+                // link() publishes the finished file, or fails if one exists
+                let draft = path + ".\(getpid())"
+                defer { unlink(draft) }
+                try record.write(toFile: draft, atomically: true, encoding: .utf8)
+                guard link(draft, path) == 0 || errno == EEXIST else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
             setRecordProblem(nil, of: service)
         } catch {
             setRecordProblem("cannot write \(path): \(error.localizedDescription)", of: service)
@@ -350,12 +360,11 @@ class ServiceManager: ObservableObject {
               let pid = Int32(exactly: fields[0]), pid > 0 else {
             return .unknown("cannot make sense of \(path)")
         }
-        // Gone only if the system says so, not if it refuses to tell. And a
-        // process we may not signal is not one we could supervise.
+        // Gone only if the system says so, not if it refuses to tell
         let start = Self.processStartTime(pid)
         let signalError = kill(pid, 0) == 0 ? 0 : errno
         if signalError == ESRCH { return .gone }
-        guard signalError == 0, let start else { return .unknown("cannot inspect process \(pid)") }
+        guard let start else { return .unknown("cannot inspect process \(pid)") }
 
         let isSameProcess: Bool
         if isLegacy {
@@ -365,7 +374,9 @@ class ServiceManager: ObservableObject {
         } else {
             isSameProcess = fields[1] == start.tv_sec && fields[2] == Int(start.tv_usec)
         }
-        return isSameProcess ? .running(pid) : .gone
+        guard isSameProcess else { return .gone }
+        // The liveness check would take it for dead and start another
+        return signalError == 0 ? .running(pid) : .unknown("not allowed to control process \(pid)")
     }
 
     /// Hashed, because names are free text: they may look like paths, or differ

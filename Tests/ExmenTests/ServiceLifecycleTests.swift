@@ -420,6 +420,26 @@ final class ServiceLifecycleTests: XCTestCase {
         XCTAssertEqual(try records(in: dir), ["Test Service.pid"])
     }
 
+    // Say, a record from before a reboot, whose PID now belongs to the system.
+    func testReusedPIDOfASystemProcessDoesNotBlockAutoStart() async throws {
+        let dir = try makePIDDirectory()
+        var first: ServiceManager? = ServiceManager(pidDirectory: dir)
+        first?.register([sleeper()])
+        first?.services[0].pid = getpid()
+        try await crash(&first, in: dir)
+        let file = dir + "/" + (try XCTUnwrap(records(in: dir).first))
+        try "1\n1\n0".write(toFile: file, atomically: true, encoding: .utf8)
+
+        let manager = ServiceManager(pidDirectory: dir)
+        manager.register([sleeper(autoStart: true)])
+        defer { manager.services[0].stop() }
+        manager.removeDeadProcessRecords()
+        manager.startAutoStartServices()
+
+        XCTAssertNil(manager.services[0].recordProblem)
+        XCTAssertEqual(manager.services[0].state, .running)
+    }
+
     func testSecondCopyRemembersItsOwnKeepAliveServiceOnQuit() throws {
         let dir = try makePIDDirectory()
         let first = ServiceManager(pidDirectory: dir)
