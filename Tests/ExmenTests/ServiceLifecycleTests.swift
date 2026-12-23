@@ -277,7 +277,6 @@ final class ServiceLifecycleTests: XCTestCase {
 
         let relaunched = ServiceManager(pidDirectory: dir)
         relaunched.register([action])
-        relaunched.reconnectKeepAliveServices()
         relaunched.startAutoStartServices()
 
         XCTAssertEqual(relaunched.services[0].pid, pid)
@@ -304,11 +303,10 @@ final class ServiceLifecycleTests: XCTestCase {
             defer { first.services[0].stop() }
 
             let files = try FileManager.default.contentsOfDirectory(atPath: dir)
-            XCTAssertEqual(files.filter { $0.hasSuffix(".pid") }.count, 1, name)
+            XCTAssertEqual(files.filter { $0.hasSuffix(".process") }.count, 1, name)
 
             let second = ServiceManager(pidDirectory: dir)
             second.register([action])
-            second.reconnectKeepAliveServices()
             XCTAssertEqual(second.services[0].pid, first.services[0].pid, name)
         }
     }
@@ -330,22 +328,88 @@ final class ServiceLifecycleTests: XCTestCase {
 
         let relaunched = ServiceManager(pidDirectory: dir)
         relaunched.register([action("PROXY")])
-        relaunched.reconnectKeepAliveServices()
         XCTAssertEqual(relaunched.services[0].pid, running.pid)
     }
 
     func testReusedPIDIsNotAdopted() throws {
         let dir = try makePIDDirectory()
-        let file = dir + "/Test Service.pid"
-        try "\(getpid())\n1.0".write(toFile: file, atomically: true, encoding: .utf8)
+        let file = dir + "/test service.process"
+        try "\(getpid())\n1\n0".write(toFile: file, atomically: true, encoding: .utf8)
         let manager = ServiceManager(pidDirectory: dir)
         manager.register([makeServiceAction(keepAlive: true)])
 
-        manager.reconnectKeepAliveServices()
-
         XCTAssertEqual(manager.services[0].state, .stopped)
         XCTAssertNil(manager.services[0].pid)
+        manager.removeDeadProcessRecords()
         XCTAssertFalse(FileManager.default.fileExists(atPath: file))
+    }
+
+    private func spawnSleep() throws -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        process.arguments = ["60"]
+        try process.run()
+        addTeardownBlock { process.terminate() }
+        return process
+    }
+
+    // PID-only files cannot name a process younger than the file itself.
+    func testOlderVersionFileWithReusedPIDIsNotAdopted() throws {
+        let dir = try makePIDDirectory()
+        let process = try spawnSleep()
+        let file = dir + "/Test Service.pid"
+        try "\(process.processIdentifier)".write(toFile: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: file)
+        let manager = ServiceManager(pidDirectory: dir)
+
+        manager.register([makeServiceAction(keepAlive: true)])
+
+        XCTAssertEqual(manager.services[0].state, .stopped)
+    }
+
+    // An old "Api%2FDev.pid" belongs to that name, not to "Api/Dev".
+    func testOlderVersionFileIsNotMistakenForEscapedName() throws {
+        let dir = try makePIDDirectory()
+        let process = try spawnSleep()
+        try "\(process.processIdentifier)".write(toFile: dir + "/Api%2FDev.pid", atomically: true, encoding: .utf8)
+        let manager = ServiceManager(pidDirectory: dir)
+
+        manager.register(["Api/Dev", "Api%2FDev"].map { makeServiceAction(name: $0, keepAlive: true) })
+
+        XCTAssertNil(manager.services[0].pid)
+        XCTAssertEqual(manager.services[1].pid, process.processIdentifier)
+    }
+
+    // Disabled at launch, enabled later in the same session.
+    func testSurvivingProcessIsAdoptedWhenConfigComesBack() throws {
+        let dir = try makePIDDirectory()
+        let action = makeServiceAction(command: "/bin/sleep", args: ["60"], keepAlive: true)
+        let first = ServiceManager(pidDirectory: dir)
+        first.register([action])
+        first.start(first.services[0])
+        defer { first.services[0].stop() }
+
+        let second = ServiceManager(pidDirectory: dir)
+        second.register([])
+        second.removeDeadProcessRecords()
+        second.register([action])
+        second.register([action])
+
+        XCTAssertEqual(second.services[0].pid, first.services[0].pid)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir), ["test service.process"])
+    }
+
+    func testDisabledAndOrderIgnoreCaseForServicesAndTiesFollowFileName() throws {
+        let dir = try makePIDDirectory()
+        for (file, name) in [("c", "Third"), ("b", "Second"), ("a", "proxy"), ("d", "First")] {
+            try "name = \"\(name)\"\ntype = \"service\"\n[service]\ncommand = \"/bin/echo\"\n"
+                .write(toFile: dir + "/\(file).toml", atomically: true, encoding: .utf8)
+        }
+        let configs = ConfigLoader(configDirectory: dir).loadAllConfigs()
+
+        let arranged = ActionService.arrange(configs, globalConfig: GlobalConfig(order: ["FIRST"], disabled: ["Proxy"]))
+
+        XCTAssertEqual(arranged.map(\.name), ["First", "Second", "Third"])
     }
 
     // Written by Exmen <= 1.3.2: PID only, name used verbatim.
@@ -360,8 +424,6 @@ final class ServiceLifecycleTests: XCTestCase {
         try "\(process.processIdentifier)".write(toFile: dir + "/\(name).pid", atomically: true, encoding: .utf8)
         let manager = ServiceManager(pidDirectory: dir)
         manager.register([makeServiceAction(name: name, keepAlive: true)])
-
-        manager.reconnectKeepAliveServices()
 
         XCTAssertEqual(manager.services[0].pid, process.processIdentifier)
     }

@@ -42,21 +42,7 @@ class ActionService: ObservableObject {
             actions = Action.samples
             print("ActionService: No configs found, using sample actions")
         } else {
-            // Filter out disabled actions
-            let disabled = Set(globalConfig?.disabled ?? [])
-            let enabledConfigs = configs.filter { !disabled.contains($0.name) }
-
-            // Apply ordering
-            let order = globalConfig?.order ?? []
-            let orderMap = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
-            // Ties keep file order; sorted(by:) alone does not promise that.
-            let sortedConfigs = enabledConfigs.enumerated().sorted {
-                let idx1 = orderMap[$0.element.name] ?? Int.max
-                let idx2 = orderMap[$1.element.name] ?? Int.max
-                return (idx1, $0.offset) < (idx2, $1.offset)
-            }.map(\.element)
-
-            let allActions = sortedConfigs.map { Action(from: $0) }
+            let allActions = Self.arrange(configs, globalConfig: globalConfig).map { Action(from: $0) }
             let regularActions = allActions.filter { !$0.isService }
             let serviceActions = allActions.filter { $0.isService }
 
@@ -69,6 +55,28 @@ class ActionService: ObservableObject {
 
         // Start status polling for actions with hooks
         StatusPoller.shared.startPolling(for: self)
+    }
+
+    /// Drop disabled configs and sort by the configured order. Service names
+    /// ignore case here as they do in ServiceManager; action names do not.
+    static func arrange(_ configs: [ActionConfig], globalConfig: GlobalConfig?) -> [ActionConfig] {
+        func matches(_ config: ActionConfig, _ name: String) -> Bool {
+            config.isService
+                ? ServiceManager.identity(config.name) == ServiceManager.identity(name)
+                : config.name == name
+        }
+        let disabled = globalConfig?.disabled ?? []
+        let order = globalConfig?.order ?? []
+
+        return configs
+            .filter { config in !disabled.contains { matches(config, $0) } }
+            .enumerated()
+            .map { file, config in
+                (rank: order.firstIndex { matches(config, $0) } ?? Int.max, file: file, config: config)
+            }
+            // Ties keep file order; sorting by rank alone does not promise that.
+            .sorted { ($0.rank, $0.file) < ($1.rank, $1.file) }
+            .map(\.config)
     }
 
     /// Apply a hook update to a specific action
