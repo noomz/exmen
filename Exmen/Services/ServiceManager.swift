@@ -167,9 +167,7 @@ class ServiceManager: ObservableObject {
                 // Do NOT terminate — let the process keep running. Its record
                 // was written at start, except by a second copy of Exmen, which
                 // must not replace one of the first.
-                if lockProblem == nil || !FileManager.default.fileExists(atPath: recordPath(name: service.action.name)) {
-                    writeRecord(of: service)
-                }
+                writeRecord(of: service, replacing: lockProblem == nil)
             } else {
                 // Off the record first: relaunching at once, as an update does,
                 // must not adopt the process while it is still shutting down.
@@ -307,7 +305,7 @@ class ServiceManager: ObservableObject {
         }
     }
 
-    private func writeRecord(of service: ManagedService) {
+    private func writeRecord(of service: ManagedService, replacing: Bool = true) {
         // Only a real PID: 0 and negatives address process groups in kill(2).
         guard let pid = service.pid, pid > 0 else { return }
         // As observed when the PID was set. Asking again could describe a
@@ -317,7 +315,8 @@ class ServiceManager: ObservableObject {
         }
         let path = recordPath(name: service.action.name)
         do {
-            try "\(pid)\n\(start.tv_sec)\n\(start.tv_usec)".write(toFile: path, atomically: true, encoding: .utf8)
+            try Data("\(pid)\n\(start.tv_sec)\n\(start.tv_usec)".utf8)
+                .write(to: URL(fileURLWithPath: path), options: replacing ? .atomic : .withoutOverwriting)
             setRecordProblem(nil, of: service)
         } catch {
             setRecordProblem("cannot write \(path): \(error.localizedDescription)", of: service)
@@ -351,10 +350,12 @@ class ServiceManager: ObservableObject {
               let pid = Int32(exactly: fields[0]), pid > 0 else {
             return .unknown("cannot make sense of \(path)")
         }
-        guard let start = Self.processStartTime(pid) else {
-            // Gone only if the system says so, not if it refuses to tell
-            return kill(pid, 0) != 0 && errno == ESRCH ? .gone : .unknown("cannot inspect process \(pid)")
-        }
+        // Gone only if the system says so, not if it refuses to tell. And a
+        // process we may not signal is not one we could supervise.
+        let start = Self.processStartTime(pid)
+        let signalError = kill(pid, 0) == 0 ? 0 : errno
+        if signalError == ESRCH { return .gone }
+        guard signalError == 0, let start else { return .unknown("cannot inspect process \(pid)") }
 
         let isSameProcess: Bool
         if isLegacy {
