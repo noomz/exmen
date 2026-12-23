@@ -46,7 +46,9 @@ class ConfigLoader {
             return []
         }
 
-        let tomlFiles = files.filter { $0.hasSuffix(".toml") }
+        // Sorted: directory order is unspecified, and the first of two services
+        // with the same name wins.
+        let tomlFiles = files.filter { $0.hasSuffix(".toml") }.sorted()
 
         // Load each config
         return tomlFiles.compactMap { filename in

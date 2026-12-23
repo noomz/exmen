@@ -45,6 +45,17 @@ struct MenuContentView: View {
 
             Divider()
 
+            // Outside the list, so it shows even when every service is hidden.
+            if !serviceManager.duplicateNames.isEmpty {
+                Text("Ignored duplicate service name: \(serviceManager.duplicateNames.joined(separator: ", ")). Rename it in its config file.")
+                    .font(.caption2)
+                    .foregroundColor(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+            }
+
             // Actions list
             if actionService.isLoading {
                 ProgressView()
@@ -78,14 +89,6 @@ struct MenuContentView: View {
                             }
                             .padding(.horizontal, 8)
                             .padding(.top, 4)
-
-                            if !serviceManager.duplicateNames.isEmpty {
-                                Text("Ignored duplicate service name: \(serviceManager.duplicateNames.joined(separator: ", ")). Rename it in its config file.")
-                                    .font(.caption2)
-                                    .foregroundColor(.red)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .padding(.horizontal, 8)
-                            }
 
                             ForEach(displayedServices) { service in
                                 ServiceRowView(service: service)
