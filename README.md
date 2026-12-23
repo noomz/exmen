@@ -206,11 +206,11 @@ Restarts use exponential backoff (1s, 2s, 4s, ... up to 30s) and stop after `max
 When `keep_alive = true`, the service process continues running after Exmen quits. On next launch, Exmen reconnects to the running process and resumes monitoring its status.
 ### Auto Start
 
-When `auto_start = true`, Exmen starts the service each time the app launches. A `keep_alive` service that is still running is reconnected instead of started again. Editing the config does not start a service, so one you stopped stays stopped until the next launch.
+When `auto_start = true`, Exmen starts the service each time the app launches. Editing the config does not start a service, so one you stopped stays stopped until the next launch.
 
-Nothing starts automatically while `config.toml` cannot be read, because Exmen then does not know which services are disabled.
+`auto_start` does not work together with `keep_alive` yet: Exmen leaves such a service stopped at launch and says so in the menu.
 
-> **Known limitation:** Exmen remembers running `keep_alive` processes only when it quits normally. If it crashes, a service with both `keep_alive` and `auto_start` can be started a second time at the next launch.
+If `config.toml` cannot be read, `auto_start` is off for that launch, because Exmen then does not know which services are disabled.
 
 ## Conditional Visibility
 
@@ -327,7 +327,7 @@ disabled = [
 | `service.restart` | string | No | `"never"`, `"on-failure"`, or `"always"` (default: `"never"`) |
 | `service.max_restarts` | int | No | Max restart attempts before "crashed" state (default: 3) |
 | `service.keep_alive` | bool | No | Keep process running after Exmen quits (default: false) |
-| `service.auto_start` | bool | No | Start the service when Exmen launches (default: false) |
+| `service.auto_start` | bool | No | Start the service when Exmen launches; not together with `keep_alive` (default: false) |
 
 ## Project Structure
 

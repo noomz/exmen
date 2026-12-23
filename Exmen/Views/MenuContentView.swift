@@ -29,6 +29,10 @@ struct MenuContentView: View {
             let names = serviceManager.duplicateNames.joined(separator: ", ")
             warnings.append("Ignored duplicate service name: \(names). Rename it in its config file.")
         }
+        let conflicts = serviceManager.autoStartConflicts.map(\.action.name)
+        if !conflicts.isEmpty {
+            warnings.append("Not started automatically: \(conflicts.joined(separator: ", ")). auto_start does not work together with keep_alive yet.")
+        }
         return warnings
     }
 

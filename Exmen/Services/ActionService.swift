@@ -40,7 +40,7 @@ class ActionService: ObservableObject {
             globalConfig = try configLoader.loadGlobalConfig()
         } catch {
             print("Failed to load \(configLoader.globalConfigPath): \(error)")
-            lastError = "config.toml could not be read, so its order and disabled lists are ignored and no service starts automatically."
+            lastError = "config.toml could not be read, so its order and disabled lists are ignored and auto_start is off."
         }
 
         if configs.isEmpty {

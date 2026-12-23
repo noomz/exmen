@@ -168,7 +168,7 @@ class ServiceManager: ObservableObject {
             // Check if process is still alive
             if kill(pid, 0) == 0 {
                 // Find matching service in the registered list
-                if let service = services.first(where: { Self.identity($0.action.name) == Self.identity(name) }) {
+                if let service = services.first(where: { $0.action.name == name }) {
                     service.pid = pid
                     service.state = .running
                     service.startedAt = Date() // approximate; real start time not persisted
@@ -185,12 +185,24 @@ class ServiceManager: ObservableObject {
         }
     }
 
-    /// Call once at app launch, after `reconnectKeepAliveServices()`, so a
-    /// keep_alive service that survived the last quit is not started twice.
-    /// Not called on config reload: a service the user stopped stays stopped.
+    /// Services that ask for both auto_start and keep_alive. They are not
+    /// auto-started: their process may have outlived Exmen without a usable PID
+    /// file (after a crash, say), and starting would launch a second copy.
+    var autoStartConflicts: [ManagedService] {
+        services.filter {
+            guard let config = $0.action.serviceConfig else { return false }
+            return config.resolvedAutoStart && config.resolvedKeepAlive
+        }
+    }
+
+    /// Call once at app launch. Not called on config reload: a service the
+    /// user stopped stays stopped.
     func startAutoStartServices() {
+        let conflicts = autoStartConflicts
         for service in services
-        where service.state == .stopped && service.action.serviceConfig?.resolvedAutoStart == true {
+        where service.state == .stopped
+            && service.action.serviceConfig?.resolvedAutoStart == true
+            && !conflicts.contains(where: { $0 === service }) {
             start(service)
         }
     }
