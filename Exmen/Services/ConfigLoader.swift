@@ -77,7 +77,9 @@ class ConfigLoader {
     /// Load global config from config.toml. Nil if there is none; throws if it
     /// cannot be read, because its `disabled` list is then unknown.
     func loadGlobalConfig() throws -> GlobalConfig? {
-        guard FileManager.default.fileExists(atPath: globalConfigPath) else { return nil }
+        // lstat, so that a symlink to a missing file is an error, not "no config"
+        var info = stat()
+        if lstat(globalConfigPath, &info) != 0 && errno == ENOENT { return nil }
         let content = try String(contentsOfFile: globalConfigPath, encoding: .utf8)
         return try TOMLDecoder().decode(GlobalConfig.self, from: content)
     }
