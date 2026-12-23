@@ -35,7 +35,13 @@ class ActionService: ObservableObject {
         lastError = nil
 
         let configs = configLoader.loadAllConfigs()
-        let globalConfig = configLoader.loadGlobalConfig()
+        var globalConfig: GlobalConfig?
+        do {
+            globalConfig = try configLoader.loadGlobalConfig()
+        } catch {
+            print("Failed to load \(configLoader.globalConfigPath): \(error)")
+            lastError = "config.toml could not be read, so its order and disabled lists are ignored and no service starts automatically."
+        }
 
         if configs.isEmpty {
             // Fall back to sample actions if no configs found

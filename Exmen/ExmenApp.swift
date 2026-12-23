@@ -211,6 +211,8 @@ struct ExmenApp: App {
         if !isTestHost {
             ServiceManager.shared.removeDeadProcessRecords()
             DispatchQueue.main.async {
+                // Without the `disabled` list this could start a disabled service
+                guard ActionService.shared.lastError == nil else { return }
                 ServiceManager.shared.startAutoStartServices()
             }
         }

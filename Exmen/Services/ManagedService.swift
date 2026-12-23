@@ -23,6 +23,10 @@ class ManagedService: ObservableObject, Identifiable {
         didSet { onPidChange?() }
     }
 
+    /// Kernel start time of `pid`, which tells it from a later process that
+    /// got the same number. Set by ServiceManager.
+    var processStart: timeval?
+
     /// Set by ServiceManager to keep the keep_alive PID file in step with `pid`.
     var onPidChange: (() -> Void)?
 

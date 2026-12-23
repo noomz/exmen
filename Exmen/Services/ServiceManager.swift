@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import CryptoKit
 
 /// Singleton that manages all active ManagedService instances.
 ///
@@ -84,6 +85,7 @@ class ServiceManager: ObservableObject {
                 let service = ManagedService(action: action)
                 service.onPidChange = { [weak self, weak service] in
                     guard let self, let service else { return }
+                    service.processStart = service.pid.flatMap(Self.processStartTime)
                     self.recordPID(of: service)
                 }
                 adoptSurvivingProcess(for: service)
@@ -96,7 +98,7 @@ class ServiceManager: ObservableObject {
             if removed.state.isActive {
                 // Dropped first, so that re-adding the config right away does
                 // not adopt the process while it is still shutting down.
-                try? FileManager.default.removeItem(atPath: recordPath(name: removed.action.name))
+                removeRecord(atPath: recordPath(name: removed.action.name))
                 removed.stop()
             }
         }
@@ -171,7 +173,7 @@ class ServiceManager: ObservableObject {
         for file in files where file.hasSuffix(Self.recordSuffix) || file.hasSuffix(Self.legacySuffix) {
             let path = (pidDirectory as NSString).appendingPathComponent(file)
             if livePID(recordedAt: path) == nil {
-                try? FileManager.default.removeItem(atPath: path)
+                removeRecord(atPath: path)
             }
         }
     }
@@ -200,7 +202,11 @@ class ServiceManager: ObservableObject {
     private func adoptSurvivingProcess(for service: ManagedService) {
         let name = service.action.name
         let current = recordPath(name: name)
-        let legacy = name.contains("/") ? nil : (pidDirectory as NSString).appendingPathComponent(name + Self.legacySuffix)
+        // Looked up in the listing: a path would also match names that only the
+        // file system considers equal.
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: pidDirectory)) ?? []
+        let legacy = files.first { $0 == name + Self.legacySuffix }
+            .map { (pidDirectory as NSString).appendingPathComponent($0) }
         guard let pid = livePID(recordedAt: current) ?? legacy.flatMap(livePID(recordedAt:)) else { return }
 
         service.pid = pid // also writes the current record
@@ -212,7 +218,7 @@ class ServiceManager: ObservableObject {
         service.startLivenessMonitor()
 
         if let legacy, FileManager.default.fileExists(atPath: current) {
-            try? FileManager.default.removeItem(atPath: legacy)
+            removeRecord(atPath: legacy)
         }
     }
 
@@ -227,8 +233,10 @@ class ServiceManager: ObservableObject {
         guard service.action.serviceConfig?.resolvedKeepAlive == true,
               // Only a real PID: 0 and negatives address process groups in kill(2).
               let pid = service.pid, pid > 0,
-              let start = Self.processStartTime(pid) else {
-            try? FileManager.default.removeItem(atPath: path)
+              // As observed when the PID was set. Asking again could describe a
+              // stranger that has since been given the same PID.
+              let start = service.processStart else {
+            removeRecord(atPath: path)
             return
         }
         try? FileManager.default.createDirectory(atPath: pidDirectory, withIntermediateDirectories: true)
@@ -239,28 +247,34 @@ class ServiceManager: ObservableObject {
     /// macOS reuses PIDs, and adopting a stranger would let Stop kill it.
     private func livePID(recordedAt path: String) -> Int32? {
         guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-        let fields = content.split(whereSeparator: \.isNewline).compactMap { Int($0) }
+        let isLegacy = path.hasSuffix(Self.legacySuffix)
+        let lines = content.split(whereSeparator: \.isNewline)
+        let fields = lines.compactMap { Int($0) }
+        guard fields.count == lines.count, fields.count == (isLegacy ? 1 : 3) else { return nil }
         // Reject 0 and negatives: both address process groups in kill(2).
-        guard let first = fields.first, let pid = Int32(exactly: first), pid > 0,
+        guard let pid = Int32(exactly: fields[0]), pid > 0,
               kill(pid, 0) == 0, let start = Self.processStartTime(pid) else { return nil }
 
-        if path.hasSuffix(Self.legacySuffix) {
+        if isLegacy {
             // No start time in there, but the process must predate the file.
             let attributes = try? FileManager.default.attributesOfItem(atPath: path)
             guard let written = attributes?[.modificationDate] as? Date else { return nil }
             return TimeInterval(start.tv_sec) <= written.timeIntervalSince1970 ? pid : nil
         }
-        return fields == [first, start.tv_sec, Int(start.tv_usec)] ? pid : nil
+        return fields[1] == start.tv_sec && fields[2] == Int(start.tv_usec) ? pid : nil
     }
 
-    /// Names are free text, so escape what would make one a path ("API/Dev",
-    /// "../x"), and "%" so that no two names share a file.
+    /// Hashed, because names are free text: they may look like paths, or differ
+    /// only in ways the file system ignores ("Straße" and "Strasse" on APFS).
     private func recordPath(name: String) -> String {
-        let file = Self.identity(name)
-            .replacingOccurrences(of: "%", with: "%25")
-            .replacingOccurrences(of: "/", with: "%2f")
-            .replacingOccurrences(of: "\0", with: "%00")
+        let identity = Self.identity(name).precomposedStringWithCanonicalMapping
+        let file = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
         return (pidDirectory as NSString).appendingPathComponent(file + Self.recordSuffix)
+    }
+
+    /// unlink, unlike FileManager.removeItem, never deletes a directory.
+    private func removeRecord(atPath path: String) {
+        unlink(path)
     }
 
     /// Kernel start time of a process; with the PID it identifies one process.
