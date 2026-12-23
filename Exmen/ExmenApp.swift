@@ -202,12 +202,14 @@ struct ExmenApp: App {
         // Initialize the action service (also registers services with ServiceManager)
         ActionService.shared.initialize()
 
-        // Reconnect to any keep_alive services that survived a previous app quit
-        ServiceManager.shared.reconnectKeepAliveServices()
+        // The test bundle is hosted in this app and reads the real config, so a
+        // test run must not adopt or launch the user's services, or take the
+        // IPC socket from the running app.
+        let isTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
 
-        // The test bundle is hosted in this app and reads the real config, so
-        // a test run must not launch the user's services.
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+        if !isTestHost {
+            // Reconnect to any keep_alive services that survived a previous app quit
+            ServiceManager.shared.reconnectKeepAliveServices()
             DispatchQueue.main.async {
                 ServiceManager.shared.startAutoStartServices()
             }
@@ -223,7 +225,9 @@ struct ExmenApp: App {
         }
 
         // Start the IPC socket server
-        SocketServer.shared.start()
+        if !isTestHost {
+            SocketServer.shared.start()
+        }
 
         _ = UpdateSettings.shared
         #if DEBUG && SPARKLE_TEST_FEED

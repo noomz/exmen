@@ -164,7 +164,7 @@ Exmen can manage long-running processes (dev servers, proxies, daemons) directly
 
 ### Defining a Service
 
-Create a TOML file in `~/.config/exmen/actions/` with `type = "service"` and a `[service]` block instead of `[script]`:
+Create a TOML file in `~/.config/exmen/actions/` with `type = "service"` and a `[service]` block instead of `[script]`. Give each service a unique `name` (upper and lower case count as the same); a repeated name is ignored and flagged in the menu.
 
 ```toml
 name = "Playwright Proxy"
@@ -203,7 +203,7 @@ Restarts use exponential backoff (1s, 2s, 4s, ... up to 30s) and stop after `max
 
 ### Keep Alive
 
-When `keep_alive = true`, the service process continues running after Exmen quits. On next launch, Exmen reconnects to the running process and resumes monitoring its status.
+When `keep_alive = true`, the service process continues running after Exmen quits. On next launch, Exmen reconnects to the running process and resumes monitoring its status. This also works after Exmen crashes or is force-quit, as long as the process itself survived.
 
 ### Auto Start
 

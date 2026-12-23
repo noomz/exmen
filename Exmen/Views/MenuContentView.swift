@@ -79,6 +79,14 @@ struct MenuContentView: View {
                             .padding(.horizontal, 8)
                             .padding(.top, 4)
 
+                            if !serviceManager.duplicateNames.isEmpty {
+                                Text("Ignored duplicate service name: \(serviceManager.duplicateNames.joined(separator: ", ")). Rename it in its config file.")
+                                    .font(.caption2)
+                                    .foregroundColor(.red)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.horizontal, 8)
+                            }
+
                             ForEach(displayedServices) { service in
                                 ServiceRowView(service: service)
                             }
