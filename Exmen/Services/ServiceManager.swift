@@ -8,7 +8,7 @@ import CryptoKit
 /// - Registering services from config (preserving running services on reload)
 /// - Starting, stopping, restarting services
 /// - Opening the standalone output window for a service
-/// - PID file management for keep_alive services
+/// - Process records, to reconnect to services that outlive Exmen
 /// - Cleanup on app termination
 @MainActor
 class ServiceManager: ObservableObject {
@@ -85,7 +85,6 @@ class ServiceManager: ObservableObject {
                 // but adopt the reparsed config so edits take effect on the
                 // next start rather than being silently dropped.
                 existing.updateConfig(from: action)
-                recordPID(of: existing) // keep_alive may have been toggled
                 updated.append(existing)
                 existingByName.removeValue(forKey: Self.identity(action.name))
             } else {
@@ -157,16 +156,21 @@ class ServiceManager: ObservableObject {
     // MARK: - App lifecycle
 
     /// Call from AppDelegate/App when the application is about to terminate.
-    /// keep_alive services are persisted via PID file; others are terminated.
+    /// keep_alive services keep running and stay on record; others are stopped.
     func handleAppWillTerminate() {
         for service in services {
             guard let config = service.action.serviceConfig else { continue }
 
             if config.resolvedKeepAlive {
                 // Do NOT terminate — let the process keep running. Its
-                // record was written at start, so a crash of Exmen is covered too.
+                // record was written at start; try again if that failed.
                 recordPID(of: service)
             } else {
+                // Off the record first: relaunching at once, as an update does,
+                // must not adopt the process while it is still shutting down.
+                if lockProblem == nil, service.recordProblem == nil {
+                    removeRecord(atPath: recordPath(name: service.action.name))
+                }
                 // Graceful termination
                 service.stop()
             }
@@ -224,7 +228,7 @@ class ServiceManager: ObservableObject {
 
     // MARK: - Process records
 
-    /// Records hold the PID and start time of a running keep_alive process.
+    /// Records hold the PID and start time of a running service.
     private static let recordSuffix = ".process"
 
     /// Exmen <= 1.3.2 wrote only the PID, on quit, to "<name verbatim>.pid".
@@ -280,14 +284,14 @@ class ServiceManager: ObservableObject {
         }
     }
 
-    /// Make the record match the service: present while a keep_alive process
-    /// runs, absent otherwise.
+    /// Make the record match the service: present while its process runs,
+    /// absent otherwise. Not only for keep_alive, which is about quitting: any
+    /// process may survive a crash of Exmen.
     private func recordPID(of service: ManagedService) {
         guard lockProblem == nil else { return }
         let path = recordPath(name: service.action.name)
 
-        guard service.action.serviceConfig?.resolvedKeepAlive == true,
-              // Only a real PID: 0 and negatives address process groups in kill(2).
+        guard // Only a real PID: 0 and negatives address process groups in kill(2).
               let pid = service.pid, pid > 0,
               // As observed when the PID was set. Asking again could describe a
               // stranger that has since been given the same PID.

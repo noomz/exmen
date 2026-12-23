@@ -332,6 +332,36 @@ final class ServiceLifecycleTests: XCTestCase {
         XCTAssertEqual(try records(in: dir), [])
     }
 
+    // A crash skips the shutdown that would have stopped it.
+    func testServiceWithoutKeepAliveSurvivingCrashIsNotDoubled() async throws {
+        let dir = try makePIDDirectory()
+        let action = sleeper(autoStart: true, keepAlive: false)
+        let original = try await leaveRunning(action, in: dir)
+        defer { original.stop() }
+
+        let relaunched = ServiceManager(pidDirectory: dir)
+        relaunched.register([action])
+        relaunched.startAutoStartServices()
+
+        XCTAssertNotNil(relaunched.services[0].pid)
+        XCTAssertEqual(relaunched.services[0].pid, original.pid)
+        XCTAssertNil(relaunched.services[0].terminalView, "must not launch a second process")
+    }
+
+    func testQuitKeepsOnlyKeepAliveServicesOnRecord() throws {
+        let dir = try makePIDDirectory()
+        let manager = ServiceManager(pidDirectory: dir)
+        manager.register([sleeper("Keep"), sleeper("Stop", keepAlive: false)])
+        manager.services.forEach(manager.start)
+        defer { manager.services[0].stop() }
+        XCTAssertEqual(try records(in: dir).count, 2)
+
+        manager.handleAppWillTerminate()
+
+        XCTAssertEqual(try records(in: dir).count, 1)
+        XCTAssertEqual(manager.services[0].state, .running)
+    }
+
     func testAutoStartStartsKeepAliveServiceThatIsNotRunning() throws {
         let manager = ServiceManager(pidDirectory: try makePIDDirectory())
         manager.register([sleeper(autoStart: true)])
@@ -452,17 +482,15 @@ final class ServiceLifecycleTests: XCTestCase {
         XCTAssertEqual(second.services.map(\.pid), processes.map(\.processIdentifier))
     }
 
-    // On reload the PID already belongs to someone else, which the liveness
-    // poll has not seen. The record must not vouch for the stranger.
+    // The recorded process is gone and macOS gave its PID to another one.
     func testReusedPIDIsNotAdopted() async throws {
         let dir = try makePIDDirectory()
         var first: ServiceManager? = ServiceManager(pidDirectory: dir)
         first?.register([sleeper()])
         first?.services[0].pid = getpid()
-        first?.services[0].processStart = timeval(tv_sec: 1, tv_usec: 0)
-        first?.register([sleeper()])
         try await crash(&first, in: dir)
-        XCTAssertEqual(try records(in: dir).count, 1)
+        let file = dir + "/" + (try XCTUnwrap(records(in: dir).first))
+        try "\(getpid())\n1\n0".write(toFile: file, atomically: true, encoding: .utf8)
 
         let second = ServiceManager(pidDirectory: dir)
         second.register([sleeper()])
