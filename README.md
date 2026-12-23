@@ -207,7 +207,13 @@ When `keep_alive = true`, the service process continues running after Exmen quit
 
 ### Auto Start
 
-When `auto_start = true`, Exmen starts the service each time the app launches. A `keep_alive` service that is still running is reconnected instead of started again. Editing the config does not start a service, so one you stopped stays stopped until the next launch.
+When `auto_start = true`, Exmen starts the service each time the app launches. Editing the config does not start a service, so one you stopped stays stopped until the next launch.
+
+Together with `keep_alive`, a service whose process is still running is reconnected instead of started again. If Exmen cannot tell, because its saved record cannot be read, it leaves the service stopped and says so in the menu.
+
+If a second copy of Exmen is opened, only the first one auto-starts services and reconnects to running ones.
+
+If `config.toml` cannot be read, `auto_start` is off for that launch, because Exmen then does not know which services are disabled.
 
 ## Conditional Visibility
 

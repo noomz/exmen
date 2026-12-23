@@ -27,6 +27,10 @@ class ManagedService: ObservableObject, Identifiable {
     /// got the same number. Set by ServiceManager.
     var processStart: timeval?
 
+    /// Why ServiceManager cannot tell whether an earlier process of this
+    /// service is still running, or cannot record the current one.
+    @Published var recordProblem: String?
+
     /// Set by ServiceManager to keep the keep_alive PID file in step with `pid`.
     var onPidChange: (() -> Void)?
 

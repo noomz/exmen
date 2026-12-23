@@ -16,6 +16,9 @@ class ServiceManager: ObservableObject {
 
     @Published var services: [ManagedService] = []
 
+    /// Services removed from config whose process has not exited yet.
+    private var stopping: [ManagedService] = []
+
     /// Service names declared by more than one config file. Only the first
     /// declaration is registered; the menu shows the conflict.
     @Published private(set) var duplicateNames: [String] = []
@@ -27,9 +30,12 @@ class ServiceManager: ObservableObject {
         self.pidDirectory = pidDirectory
     }
 
-    /// Under XCTest even `shared` must stay away from the real PID files: the
-    /// test host loads the user's config, and its idle copies of their services
-    /// would delete the files of the ones that are running.
+    deinit {
+        if instanceLock >= 0 { close(instanceLock) }
+    }
+
+    /// Under XCTest even `shared` must stay away from the real records: the
+    /// test host loads the user's config.
     nonisolated static let defaultPIDDirectory: String = {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
             return NSTemporaryDirectory() + "exmen-test-host-\(getpid())"
@@ -63,9 +69,11 @@ class ServiceManager: ObservableObject {
         }
         duplicateNames = duplicates
 
-        // Build lookup by name for existing services
+        // Build lookup by name for existing services, including those still
+        // shutting down after their config was removed: if it is back already,
+        // their process must not get a second owner.
         var existingByName: [String: ManagedService] = [:]
-        for svc in services {
+        for svc in stopping + services {
             existingByName[Self.identity(svc.action.name)] = svc
         }
 
@@ -87,20 +95,20 @@ class ServiceManager: ObservableObject {
                     guard let self, let service else { return }
                     service.processStart = service.pid.flatMap(Self.processStartTime)
                     self.recordPID(of: service)
+                    if service.pid == nil { self.stopping.removeAll { $0 === service } }
                 }
                 adoptSurvivingProcess(for: service)
                 updated.append(service)
             }
         }
 
-        // Remaining entries in existingByName were deleted from config
-        for removed in existingByName.values {
-            if removed.state.isActive {
-                // Dropped first, so that re-adding the config right away does
-                // not adopt the process while it is still shutting down.
-                removeRecord(atPath: recordPath(name: removed.action.name))
-                removed.stop()
-            }
+        // Remaining entries in existingByName were deleted from config. Hold on
+        // to them until their process is gone: stop() escalates to SIGKILL only
+        // as long as the service exists.
+        let alreadyStopping = stopping
+        stopping = existingByName.values.filter { $0.state.isActive }
+        for service in stopping where !alreadyStopping.contains(where: { $0 === service }) {
+            service.stop()
         }
 
         services = updated
@@ -166,24 +174,50 @@ class ServiceManager: ObservableObject {
     }
 
     /// Call at app launch: forget processes that are gone, including those of
-    /// services no longer in the config. Records of live ones are kept, because
-    /// their config may come back.
+    /// services no longer in the config. All other records are kept: a config
+    /// may come back, and an unreadable record may describe a live process.
     func removeDeadProcessRecords() {
-        let files = (try? FileManager.default.contentsOfDirectory(atPath: pidDirectory)) ?? []
-        for file in files where file.hasSuffix(Self.recordSuffix) || file.hasSuffix(Self.legacySuffix) {
+        guard lockProblem == nil else { return }
+        for file in (try? recordFiles()) ?? [] {
             let path = (pidDirectory as NSString).appendingPathComponent(file)
-            if livePID(recordedAt: path) == nil {
+            if case .gone = recordedProcess(atPath: path) {
                 removeRecord(atPath: path)
             }
         }
     }
 
+    /// Why no service was auto-started at launch. Nil if auto-start ran.
+    @Published private(set) var autoStartProblem: String?
+
+    /// Held until this process ends. A second copy of Exmen (a development
+    /// build, say) must not start every service again, nor adopt and restart
+    /// the processes of the first.
+    private var instanceLock: Int32 = -1
+
+    /// Why this copy may not manage process records. Nil if it holds the lock.
+    private lazy var lockProblem: String? = {
+        try? FileManager.default.createDirectory(atPath: pidDirectory, withIntermediateDirectories: true)
+        let path = (pidDirectory as NSString).appendingPathComponent("auto-start.lock")
+        // O_CLOEXEC: services must not inherit the lock and outlive us with it.
+        instanceLock = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_EXLOCK | O_NONBLOCK, 0o600)
+        guard instanceLock < 0 else { return nil }
+        let error = errno
+        return error == EWOULDBLOCK
+            ? "Another copy of Exmen is running, so auto_start is off in this one."
+            : "auto_start is off: cannot open \(path) (\(String(cString: strerror(error))))."
+    }()
+
     /// Call once at app launch, after services are registered. Registering
     /// adopts processes that survived the last quit, so none is started twice.
     /// Not called on config reload: a service the user stopped stays stopped.
     func startAutoStartServices() {
+        autoStartProblem = lockProblem
+        guard autoStartProblem == nil else { return }
         for service in services
-        where service.state == .stopped && service.action.serviceConfig?.resolvedAutoStart == true {
+        where service.state == .stopped
+            && service.action.serviceConfig?.resolvedAutoStart == true
+            // Its process may still be running
+            && service.recordProblem == nil {
             start(service)
         }
     }
@@ -197,71 +231,110 @@ class ServiceManager: ObservableObject {
     /// Read for migration, never written.
     private static let legacySuffix = ".pid"
 
+    private enum RecordedProcess {
+        case running(Int32)
+        case gone
+        /// The record is there but does not tell. Its process may be running.
+        case unknown(String)
+    }
+
     /// Reconnect a newly registered service to its process, if one survived an
     /// earlier quit or crash of Exmen.
     private func adoptSurvivingProcess(for service: ManagedService) {
-        let name = service.action.name
-        let current = recordPath(name: name)
-        // Looked up in the listing: a path would also match names that only the
-        // file system considers equal.
-        let files = (try? FileManager.default.contentsOfDirectory(atPath: pidDirectory)) ?? []
-        let legacy = files.first { $0 == name + Self.legacySuffix }
-            .map { (pidDirectory as NSString).appendingPathComponent($0) }
-        guard let pid = livePID(recordedAt: current) ?? legacy.flatMap(livePID(recordedAt:)) else { return }
+        guard lockProblem == nil else { return }
+        let current = recordPath(name: service.action.name)
+        let legacy: String?
+        do {
+            // Looked up in the listing: a path would also match names that only
+            // the file system considers equal.
+            let name = service.action.name + Self.legacySuffix
+            let files = try recordFiles()
+            legacy = (files.first { $0 == name } ?? files.first { Self.identity($0) == Self.identity(name) })
+                .map { (pidDirectory as NSString).appendingPathComponent($0) }
+        } catch {
+            service.recordProblem = "cannot list \(pidDirectory): \(error.localizedDescription)"
+            return
+        }
 
-        service.pid = pid // also writes the current record
-        service.state = .running
-        service.startedAt = Date() // approximate; real start time not persisted
-        // terminalView is nil — output unavailable until restart. Start the
-        // liveness monitor since there is no PTY delegate to deliver
-        // processTerminated when the process exits.
-        service.startLivenessMonitor()
+        var found = recordedProcess(atPath: current)
+        if case .gone = found, let legacy { found = recordedProcess(atPath: legacy) }
 
-        if let legacy, FileManager.default.fileExists(atPath: current) {
-            removeRecord(atPath: legacy)
+        switch found {
+        case .gone:
+            return
+        case .unknown(let problem):
+            service.recordProblem = problem
+        case .running(let pid):
+            service.pid = pid // also writes the current record
+            service.state = .running
+            service.startedAt = Date() // approximate; real start time not persisted
+            // terminalView is nil — output unavailable until restart. Start the
+            // liveness monitor since there is no PTY delegate to deliver
+            // processTerminated when the process exits.
+            service.startLivenessMonitor()
+
+            // Only once the new record is known to describe the same process
+            if let legacy, case .running(pid) = recordedProcess(atPath: current) {
+                removeRecord(atPath: legacy)
+            }
         }
     }
 
     /// Make the record match the service: present while a keep_alive process
     /// runs, absent otherwise.
     private func recordPID(of service: ManagedService) {
-        // A service removed from config can exit after a new one took its name.
-        let identity = Self.identity(service.action.name)
-        guard !services.contains(where: { $0 !== service && Self.identity($0.action.name) == identity }) else { return }
-
+        guard lockProblem == nil else { return }
         let path = recordPath(name: service.action.name)
+
         guard service.action.serviceConfig?.resolvedKeepAlive == true,
               // Only a real PID: 0 and negatives address process groups in kill(2).
               let pid = service.pid, pid > 0,
               // As observed when the PID was set. Asking again could describe a
               // stranger that has since been given the same PID.
               let start = service.processStart else {
-            removeRecord(atPath: path)
+            if service.recordProblem == nil { removeRecord(atPath: path) }
             return
         }
-        try? FileManager.default.createDirectory(atPath: pidDirectory, withIntermediateDirectories: true)
-        try? "\(pid)\n\(start.tv_sec)\n\(start.tv_usec)".write(toFile: path, atomically: true, encoding: .utf8)
+        do {
+            try "\(pid)\n\(start.tv_sec)\n\(start.tv_usec)".write(toFile: path, atomically: true, encoding: .utf8)
+            service.recordProblem = nil
+        } catch {
+            service.recordProblem = "cannot write \(path): \(error.localizedDescription)"
+        }
     }
 
-    /// The recorded PID, if it still belongs to the process that was recorded.
-    /// macOS reuses PIDs, and adopting a stranger would let Stop kill it.
-    private func livePID(recordedAt path: String) -> Int32? {
-        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+    private func recordFiles() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: pidDirectory)
+            .filter { $0.hasSuffix(Self.recordSuffix) || $0.hasSuffix(Self.legacySuffix) }
+    }
+
+    /// Whether the process that was recorded is still running. macOS reuses
+    /// PIDs, and adopting a stranger would let Stop kill it.
+    private func recordedProcess(atPath path: String) -> RecordedProcess {
+        var info = stat()
+        if lstat(path, &info) != 0 && errno == ENOENT { return .gone }
+        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else {
+            return .unknown("cannot read \(path)")
+        }
         let isLegacy = path.hasSuffix(Self.legacySuffix)
         let lines = content.split(whereSeparator: \.isNewline)
         let fields = lines.compactMap { Int($0) }
-        guard fields.count == lines.count, fields.count == (isLegacy ? 1 : 3) else { return nil }
-        // Reject 0 and negatives: both address process groups in kill(2).
-        guard let pid = Int32(exactly: fields[0]), pid > 0,
-              kill(pid, 0) == 0, let start = Self.processStartTime(pid) else { return nil }
+        guard fields.count == lines.count, fields.count == (isLegacy ? 1 : 3),
+              // 0 and negatives address process groups in kill(2).
+              let pid = Int32(exactly: fields[0]), pid > 0 else {
+            return .unknown("cannot make sense of \(path)")
+        }
+        guard kill(pid, 0) == 0, let start = Self.processStartTime(pid) else { return .gone }
 
+        let isSameProcess: Bool
         if isLegacy {
             // No start time in there, but the process must predate the file.
-            let attributes = try? FileManager.default.attributesOfItem(atPath: path)
-            guard let written = attributes?[.modificationDate] as? Date else { return nil }
-            return TimeInterval(start.tv_sec) <= written.timeIntervalSince1970 ? pid : nil
+            let written = info.st_mtimespec
+            isSameProcess = (start.tv_sec, Int(start.tv_usec) * 1000) <= (written.tv_sec, written.tv_nsec)
+        } else {
+            isSameProcess = fields[1] == start.tv_sec && fields[2] == Int(start.tv_usec)
         }
-        return fields[1] == start.tv_sec && fields[2] == Int(start.tv_usec) ? pid : nil
+        return isSameProcess ? .running(pid) : .gone
     }
 
     /// Hashed, because names are free text: they may look like paths, or differ
