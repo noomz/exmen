@@ -46,7 +46,9 @@ class ConfigLoader {
             return []
         }
 
-        let tomlFiles = files.filter { $0.hasSuffix(".toml") }
+        // Sorted: directory order is unspecified, and the first of two services
+        // with the same name wins.
+        let tomlFiles = files.filter { $0.hasSuffix(".toml") }.sorted()
 
         // Load each config
         return tomlFiles.compactMap { filename in
@@ -72,20 +74,14 @@ class ConfigLoader {
         }
     }
 
-    /// Load global config from config.toml
-    func loadGlobalConfig() -> GlobalConfig? {
-        guard let data = FileManager.default.contents(atPath: globalConfigPath),
-              let content = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-
-        do {
-            let decoder = TOMLDecoder()
-            return try decoder.decode(GlobalConfig.self, from: content)
-        } catch {
-            print("Failed to parse global config at \(globalConfigPath): \(error)")
-            return nil
-        }
+    /// Load global config from config.toml. Nil if there is none; throws if it
+    /// cannot be read, because its `disabled` list is then unknown.
+    func loadGlobalConfig() throws -> GlobalConfig? {
+        // lstat, so that a symlink to a missing file is an error, not "no config"
+        var info = stat()
+        if lstat(globalConfigPath, &info) != 0 && errno == ENOENT { return nil }
+        let content = try String(contentsOfFile: globalConfigPath, encoding: .utf8)
+        return try TOMLDecoder().decode(GlobalConfig.self, from: content)
     }
 
     /// Ensure config directory exists, create if needed
