@@ -19,17 +19,7 @@ class ManagedService: ObservableObject, Identifiable {
     @Published var action: Action
 
     @Published var state: ServiceState = .stopped
-    @Published var pid: Int32? {
-        didSet { onPidChange?() }
-    }
-
-    /// Kernel start time of `pid`, which tells it from a later process that
-    /// got the same number. Set by ServiceManager.
-    var processStart: timeval?
-
-    /// Set by ServiceManager to keep the keep_alive PID file in step with `pid`.
-    var onPidChange: (() -> Void)?
-
+    @Published var pid: Int32?
     @Published var startedAt: Date?
 
     /// Last failure reason, surfaced in the menu row and as a notification.
