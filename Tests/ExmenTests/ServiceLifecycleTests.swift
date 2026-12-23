@@ -286,7 +286,52 @@ final class ServiceLifecycleTests: XCTestCase {
         original.stop()
         let stopped = await waitForState(original, timeout: 20) { $0 == .stopped }
         XCTAssertTrue(stopped)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: dir + "/Test Service.pid"))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir), [])
+    }
+
+    func testTestRunsDoNotUseTheRealPIDDirectory() {
+        XCTAssertFalse(ServiceManager.defaultPIDDirectory.contains(".config/exmen"))
+    }
+
+    // "API/Dev" is not a usable file name, and "../x" would escape the directory.
+    func testServiceNamesThatLookLikePathsStayInsidePIDDirectory() throws {
+        for name in ["API/Dev", "../outside"] {
+            let dir = try makePIDDirectory()
+            let action = makeServiceAction(name: name, command: "/bin/sleep", args: ["60"], keepAlive: true)
+            let first = ServiceManager(pidDirectory: dir)
+            first.register([action])
+            first.start(first.services[0])
+            defer { first.services[0].stop() }
+
+            let files = try FileManager.default.contentsOfDirectory(atPath: dir)
+            XCTAssertEqual(files.filter { $0.hasSuffix(".pid") }.count, 1, name)
+
+            let second = ServiceManager(pidDirectory: dir)
+            second.register([action])
+            second.reconnectKeepAliveServices()
+            XCTAssertEqual(second.services[0].pid, first.services[0].pid, name)
+        }
+    }
+
+    func testChangingCaseOfNameKeepsRunningService() throws {
+        let dir = try makePIDDirectory()
+        func action(_ name: String) -> Action {
+            makeServiceAction(name: name, command: "/bin/sleep", args: ["60"], autoStart: true, keepAlive: true)
+        }
+        let first = ServiceManager(pidDirectory: dir)
+        first.register([action("Proxy")])
+        first.startAutoStartServices()
+        let running = first.services[0]
+        defer { running.stop() }
+
+        first.register([action("proxy")])
+        XCTAssertTrue(first.services[0] === running)
+        XCTAssertEqual(running.state, .running)
+
+        let relaunched = ServiceManager(pidDirectory: dir)
+        relaunched.register([action("PROXY")])
+        relaunched.reconnectKeepAliveServices()
+        XCTAssertEqual(relaunched.services[0].pid, running.pid)
     }
 
     func testReusedPIDIsNotAdopted() throws {
@@ -303,16 +348,18 @@ final class ServiceLifecycleTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file))
     }
 
-    func testPIDFileWithoutStartTimeStillReconnects() throws {
+    // Written by Exmen <= 1.3.2: PID only, name used verbatim.
+    func testPIDFileFromOlderVersionStillReconnects() throws {
+        let name = "CLIProxy · noomz (pi profile)"
         let dir = try makePIDDirectory()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sleep")
         process.arguments = ["60"]
         try process.run()
         defer { process.terminate() }
-        try "\(process.processIdentifier)".write(toFile: dir + "/Test Service.pid", atomically: true, encoding: .utf8)
+        try "\(process.processIdentifier)".write(toFile: dir + "/\(name).pid", atomically: true, encoding: .utf8)
         let manager = ServiceManager(pidDirectory: dir)
-        manager.register([makeServiceAction(keepAlive: true)])
+        manager.register([makeServiceAction(name: name, keepAlive: true)])
 
         manager.reconnectKeepAliveServices()
 

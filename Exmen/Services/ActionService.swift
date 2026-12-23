@@ -49,11 +49,12 @@ class ActionService: ObservableObject {
             // Apply ordering
             let order = globalConfig?.order ?? []
             let orderMap = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
-            let sortedConfigs = enabledConfigs.sorted {
-                let idx1 = orderMap[$0.name] ?? Int.max
-                let idx2 = orderMap[$1.name] ?? Int.max
-                return idx1 < idx2
-            }
+            // Ties keep file order; sorted(by:) alone does not promise that.
+            let sortedConfigs = enabledConfigs.enumerated().sorted {
+                let idx1 = orderMap[$0.element.name] ?? Int.max
+                let idx2 = orderMap[$1.element.name] ?? Int.max
+                return (idx1, $0.offset) < (idx2, $1.offset)
+            }.map(\.element)
 
             let allActions = sortedConfigs.map { Action(from: $0) }
             let regularActions = allActions.filter { !$0.isService }

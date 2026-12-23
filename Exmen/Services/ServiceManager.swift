@@ -22,8 +22,24 @@ class ServiceManager: ObservableObject {
     private let pidDirectory: String
 
     /// App code uses `shared`; tests create isolated instances.
-    init(pidDirectory: String = NSHomeDirectory() + "/.config/exmen/services") {
+    init(pidDirectory: String = ServiceManager.defaultPIDDirectory) {
         self.pidDirectory = pidDirectory
+    }
+
+    /// Under XCTest even `shared` must stay away from the real PID files: the
+    /// test host loads the user's config, and its idle copies of their services
+    /// would delete the files of the ones that are running.
+    nonisolated static let defaultPIDDirectory: String = {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return NSTemporaryDirectory() + "exmen-test-host-\(getpid())"
+        }
+        return NSHomeDirectory() + "/.config/exmen/services"
+    }()
+
+    /// What makes two service names the same service. The CLI ignores case, so
+    /// everything else has to as well.
+    private static func identity(_ name: String) -> String {
+        name.lowercased()
     }
 
     // MARK: - Registration
@@ -38,7 +54,7 @@ class ServiceManager: ObservableObject {
         var duplicates: [String] = []
         let serviceActions = actions.filter { action in
             guard action.isService else { return false }
-            guard seenNames.insert(action.name.lowercased()).inserted else {
+            guard seenNames.insert(Self.identity(action.name)).inserted else {
                 duplicates.append(action.name)
                 return false
             }
@@ -49,20 +65,20 @@ class ServiceManager: ObservableObject {
         // Build lookup by name for existing services
         var existingByName: [String: ManagedService] = [:]
         for svc in services {
-            existingByName[svc.action.name] = svc
+            existingByName[Self.identity(svc.action.name)] = svc
         }
 
         var updated: [ManagedService] = []
 
         for action in serviceActions {
-            if let existing = existingByName[action.name] {
+            if let existing = existingByName[Self.identity(action.name)] {
                 // Config reload: preserve running service, don't restart it,
                 // but adopt the reparsed config so edits take effect on the
                 // next start rather than being silently dropped.
                 existing.updateConfig(from: action)
                 recordPID(of: existing) // keep_alive may have been toggled
                 updated.append(existing)
-                existingByName.removeValue(forKey: action.name)
+                existingByName.removeValue(forKey: Self.identity(action.name))
             } else {
                 // New service from config
                 let service = ManagedService(action: action)
@@ -148,28 +164,30 @@ class ServiceManager: ObservableObject {
         guard let files = try? FileManager.default.contentsOfDirectory(atPath: pidDirectory) else { return }
 
         for file in files where file.hasSuffix(".pid") {
-            let name = String(file.dropLast(4))
-            guard let (pid, startTime) = readPIDFile(name: name) else { continue }
+            // Compared lowercased: Exmen <= 1.3.2 kept the case of the name.
+            // A file without a service may belong to a config that comes back.
+            guard let service = services.first(where: {
+                Self.pidFileName(for: $0.action.name) == file.lowercased()
+            }) else { continue }
+
+            let path = (pidDirectory as NSString).appendingPathComponent(file)
+            let recorded = readPIDFile(atPath: path)
+            // Adopting the process below writes a current file.
+            try? FileManager.default.removeItem(atPath: path)
 
             // Alive, and the same process we recorded: macOS reuses PIDs, and
             // adopting a stranger would let Stop kill it. Files written by
             // Exmen <= 1.3.2 have no start time and are trusted on PID alone.
-            if kill(pid, 0) == 0, startTime == nil || startTime == Self.processStartTime(pid) {
-                // Find matching service in the registered list
-                if let service = services.first(where: { $0.action.name == name }) {
-                    service.pid = pid
-                    service.state = .running
-                    service.startedAt = Date() // approximate; real start time not persisted
-                    // terminalView is nil — output unavailable until restart.
-                    // Start liveness monitor since there is no PTY delegate
-                    // to deliver processTerminated when the process exits.
-                    service.startLivenessMonitor()
-                }
-                // If no matching service found, the config may have been deleted; leave PID file
-            } else {
-                // Process dead — clean up stale PID file
-                deletePIDFile(name: name)
-            }
+            guard let (pid, startTime) = recorded, kill(pid, 0) == 0,
+                  startTime == nil || startTime == Self.processStartTime(pid) else { continue }
+
+            service.pid = pid
+            service.state = .running
+            service.startedAt = Date() // approximate; real start time not persisted
+            // terminalView is nil — output unavailable until restart.
+            // Start liveness monitor since there is no PTY delegate
+            // to deliver processTerminated when the process exits.
+            service.startLivenessMonitor()
         }
     }
 
@@ -188,35 +206,44 @@ class ServiceManager: ObservableObject {
     /// Make the PID file match the service: present while a keep_alive process
     /// runs, absent otherwise.
     private func recordPID(of service: ManagedService) {
-        let name = service.action.name
+        let path = pidFilePath(name: service.action.name)
         // A service removed from config can exit after a new one took its name.
-        guard !services.contains(where: { $0 !== service && $0.action.name == name }) else { return }
+        let identity = Self.identity(service.action.name)
+        guard !services.contains(where: { $0 !== service && Self.identity($0.action.name) == identity }) else { return }
 
         guard service.action.serviceConfig?.resolvedKeepAlive == true,
               // Only a real PID: 0 and negatives address process groups in kill(2).
               let pid = service.pid, pid > 0,
               let startTime = Self.processStartTime(pid) else {
-            deletePIDFile(name: name)
+            try? FileManager.default.removeItem(atPath: path)
             return
         }
         try? FileManager.default.createDirectory(atPath: pidDirectory, withIntermediateDirectories: true)
-        try? "\(pid)\n\(startTime)".write(toFile: pidFilePath(name: name), atomically: true, encoding: .utf8)
+        try? "\(pid)\n\(startTime)".write(toFile: path, atomically: true, encoding: .utf8)
     }
 
-    private func readPIDFile(name: String) -> (pid: Int32, startTime: String?)? {
-        guard let content = try? String(contentsOfFile: pidFilePath(name: name), encoding: .utf8) else { return nil }
+    private func readPIDFile(atPath path: String) -> (pid: Int32, startTime: String?)? {
+        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
         let lines = content.split(whereSeparator: \.isNewline)
         // Reject 0 and negatives: both address process groups in kill(2).
         guard let first = lines.first, let pid = Int32(first), pid > 0 else { return nil }
         return (pid, lines.count > 1 ? String(lines[1]) : nil)
     }
 
-    private func deletePIDFile(name: String) {
-        try? FileManager.default.removeItem(atPath: pidFilePath(name: name))
+    private func pidFilePath(name: String) -> String {
+        (pidDirectory as NSString).appendingPathComponent(Self.pidFileName(for: name))
     }
 
-    private func pidFilePath(name: String) -> String {
-        (pidDirectory as NSString).appendingPathComponent("\(name).pid")
+    /// Names are free text, so escape what would make one a path ("API/Dev",
+    /// "../x"), and "%" so that no two names share a file.
+    private static func pidFileName(for name: String) -> String {
+        // Everything else, "·" included, stays as is to match files written by
+        // Exmen <= 1.3.2. Lowercase hex, because names are compared lowercased.
+        identity(name)
+            .replacingOccurrences(of: "%", with: "%25")
+            .replacingOccurrences(of: "/", with: "%2f")
+            .replacingOccurrences(of: "\0", with: "%00")
+            + ".pid"
     }
 
     /// Kernel start time of a process; with the PID it identifies one process.
