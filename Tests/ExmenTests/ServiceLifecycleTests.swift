@@ -15,7 +15,8 @@ final class ServiceLifecycleTests: XCTestCase {
         command: String = "/bin/echo",
         args: [String]? = ["hello"],
         restart: RestartPolicy? = nil,
-        maxRestarts: Int? = nil
+        maxRestarts: Int? = nil,
+        autoStart: Bool? = nil
     ) -> Action {
         let config = ServiceConfig(
             command: command,
@@ -23,6 +24,7 @@ final class ServiceLifecycleTests: XCTestCase {
             restart: restart,
             max_restarts: maxRestarts,
             keep_alive: false,
+            auto_start: autoStart,
             working_dir: nil,
             env: nil
         )
@@ -217,6 +219,42 @@ final class ServiceLifecycleTests: XCTestCase {
         XCTAssertEqual(service.id, originalId)
     }
 
+    // MARK: - Auto start
+
+    func testLaunchStartsOnlyAutoStartServices() {
+        let manager = ServiceManager()
+        manager.register([
+            makeServiceAction(name: "Auto", command: "/bin/sleep", args: ["30"], autoStart: true),
+            makeServiceAction(name: "Off", command: "/bin/sleep", args: ["30"], autoStart: false),
+            makeServiceAction(name: "Unset", command: "/bin/sleep", args: ["30"])
+        ])
+        defer { manager.services.forEach { $0.stop() } }
+
+        manager.startAutoStartServices()
+
+        XCTAssertEqual(manager.services.map(\.state), [.running, .stopped, .stopped])
+    }
+
+    func testAutoStartLeavesReconnectedServiceAlone() {
+        let manager = ServiceManager()
+        manager.register([makeServiceAction(command: "/bin/sleep", args: ["30"], autoStart: true)])
+        let service = manager.services[0]
+        service.state = .running
+
+        manager.startAutoStartServices()
+
+        XCTAssertNil(service.terminalView, "must not launch a second process")
+    }
+
+    func testReloadDoesNotStartAutoStartService() {
+        let manager = ServiceManager()
+        let action = makeServiceAction(autoStart: true)
+        manager.register([action])
+        manager.register([action])
+
+        XCTAssertEqual(manager.services.map(\.state), [.stopped])
+    }
+
     // MARK: - Working directory
 
     // A bundled .app runs with cwd `/`. Inheriting that meant any service
@@ -225,7 +263,7 @@ final class ServiceLifecycleTests: XCTestCase {
     func testWorkingDirDefaultsToHomeNotFilesystemRoot() {
         let config = ServiceConfig(
             command: "/bin/echo", args: nil, restart: nil,
-            max_restarts: nil, keep_alive: nil, working_dir: nil, env: nil
+            max_restarts: nil, keep_alive: nil, auto_start: nil, working_dir: nil, env: nil
         )
 
         XCTAssertEqual(config.resolvedWorkingDir, NSHomeDirectory())
@@ -235,7 +273,7 @@ final class ServiceLifecycleTests: XCTestCase {
     func testExplicitWorkingDirIsTildeExpanded() {
         let config = ServiceConfig(
             command: "/bin/echo", args: nil, restart: nil,
-            max_restarts: nil, keep_alive: nil, working_dir: "~/Documents", env: nil
+            max_restarts: nil, keep_alive: nil, auto_start: nil, working_dir: "~/Documents", env: nil
         )
 
         XCTAssertEqual(config.resolvedWorkingDir, NSHomeDirectory() + "/Documents")

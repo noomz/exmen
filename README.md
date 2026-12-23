@@ -205,6 +205,10 @@ Restarts use exponential backoff (1s, 2s, 4s, ... up to 30s) and stop after `max
 
 When `keep_alive = true`, the service process continues running after Exmen quits. On next launch, Exmen reconnects to the running process and resumes monitoring its status.
 
+### Auto Start
+
+When `auto_start = true`, Exmen starts the service each time the app launches. A `keep_alive` service that is still running is reconnected instead of started again. Editing the config does not start a service, so one you stopped stays stopped until the next launch.
+
 ## Conditional Visibility
 
 Hide an action or service unless the machine has what it needs. All specified checks must pass (AND). Omit `[when]` to always show the item.
@@ -320,6 +324,7 @@ disabled = [
 | `service.restart` | string | No | `"never"`, `"on-failure"`, or `"always"` (default: `"never"`) |
 | `service.max_restarts` | int | No | Max restart attempts before "crashed" state (default: 3) |
 | `service.keep_alive` | bool | No | Keep process running after Exmen quits (default: false) |
+| `service.auto_start` | bool | No | Start the service when Exmen launches (default: false) |
 
 ## Project Structure
 

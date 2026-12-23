@@ -205,6 +205,14 @@ struct ExmenApp: App {
         // Reconnect to any keep_alive services that survived a previous app quit
         ServiceManager.shared.reconnectKeepAliveServices()
 
+        // The test bundle is hosted in this app and reads the real config, so
+        // a test run must not launch the user's services.
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            DispatchQueue.main.async {
+                ServiceManager.shared.startAutoStartServices()
+            }
+        }
+
         // Register for app termination to clean up non-keep_alive services
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
