@@ -199,30 +199,32 @@ class ServiceManager: ObservableObject {
         }
     }
 
-    /// True when auto-start was left to another running copy of Exmen.
-    @Published private(set) var isAutoStartHeldElsewhere = false
+    /// Why no service was auto-started at launch. Nil if auto-start ran.
+    @Published private(set) var autoStartProblem: String?
 
     /// Held until this process ends, so that a second copy of Exmen (a
     /// development build, say) does not start every service again.
     private var autoStartLock: Int32 = -1
 
-    private func acquireAutoStartLock() -> Bool {
-        guard autoStartLock < 0 else { return true }
+    /// Returns why the lock could not be taken, or nil once it is held.
+    private func acquireAutoStartLock() -> String? {
+        guard autoStartLock < 0 else { return nil }
         try? FileManager.default.createDirectory(atPath: pidDirectory, withIntermediateDirectories: true)
         let path = (pidDirectory as NSString).appendingPathComponent("auto-start.lock")
         // O_CLOEXEC: services must not inherit the lock and outlive us with it.
         autoStartLock = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_EXLOCK | O_NONBLOCK, 0o600)
-        // Any other error says nothing about a second copy, so carry on.
-        return autoStartLock >= 0 || errno != EWOULDBLOCK
+        guard autoStartLock < 0 else { return nil }
+        let error = errno
+        return error == EWOULDBLOCK
+            ? "Another copy of Exmen is running, so auto_start is off in this one."
+            : "auto_start is off: cannot open \(path) (\(String(cString: strerror(error))))."
     }
 
     /// Call once at app launch. Not called on config reload: a service the
     /// user stopped stays stopped.
     func startAutoStartServices() {
-        guard acquireAutoStartLock() else {
-            isAutoStartHeldElsewhere = true
-            return
-        }
+        autoStartProblem = acquireAutoStartLock()
+        guard autoStartProblem == nil else { return }
         let conflicts = autoStartConflicts
         for service in services
         where service.state == .stopped
