@@ -29,8 +29,8 @@ struct MenuContentView: View {
             let names = serviceManager.duplicateNames.joined(separator: ", ")
             warnings.append("Ignored duplicate service name: \(names). Rename it in its config file.")
         }
-        if serviceManager.isAutoStartHeldElsewhere {
-            warnings.append("Another copy of Exmen is running, so auto_start is off in this one.")
+        if let problem = serviceManager.autoStartProblem {
+            warnings.append(problem)
         }
         let conflicts = serviceManager.autoStartConflicts.map(\.action.name)
         if !conflicts.isEmpty {

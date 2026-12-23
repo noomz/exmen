@@ -298,7 +298,7 @@ final class ServiceLifecycleTests: XCTestCase {
         second.register([action])
         second.startAutoStartServices()
         XCTAssertEqual(second.services[0].state, .stopped)
-        XCTAssertTrue(second.isAutoStartHeldElsewhere)
+        XCTAssertEqual(second.autoStartProblem?.contains("Another copy"), true)
 
         // The service is still running here: it must not hold the lock.
         weak var released = first
@@ -317,6 +317,18 @@ final class ServiceLifecycleTests: XCTestCase {
 
         running.stop()
         third.services[0].stop()
+    }
+
+    func testNothingAutoStartsWhenLockCannotBeOpened() throws {
+        let dir = try makePIDDirectory()
+        try FileManager.default.createDirectory(atPath: dir + "/auto-start.lock", withIntermediateDirectories: true)
+        let manager = ServiceManager(pidDirectory: dir)
+        manager.register([makeServiceAction(command: "/bin/sleep", args: ["30"], autoStart: true)])
+
+        manager.startAutoStartServices()
+
+        XCTAssertEqual(manager.services[0].state, .stopped)
+        XCTAssertEqual(manager.autoStartProblem?.contains("cannot open"), true)
     }
 
     // MARK: - Global config
