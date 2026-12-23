@@ -210,6 +210,8 @@ When `auto_start = true`, Exmen starts the service each time the app launches. E
 
 `auto_start` does not work together with `keep_alive` yet: Exmen leaves such a service stopped at launch and says so in the menu.
 
+If a second copy of Exmen is opened, only the first one auto-starts services.
+
 If `config.toml` cannot be read, `auto_start` is off for that launch, because Exmen then does not know which services are disabled.
 
 ## Conditional Visibility
