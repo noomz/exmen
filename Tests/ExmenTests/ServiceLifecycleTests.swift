@@ -16,14 +16,15 @@ final class ServiceLifecycleTests: XCTestCase {
         args: [String]? = ["hello"],
         restart: RestartPolicy? = nil,
         maxRestarts: Int? = nil,
-        autoStart: Bool? = nil
+        autoStart: Bool? = nil,
+        keepAlive: Bool = false
     ) -> Action {
         let config = ServiceConfig(
             command: command,
             args: args,
             restart: restart,
             max_restarts: maxRestarts,
-            keep_alive: false,
+            keep_alive: keepAlive,
             auto_start: autoStart,
             working_dir: nil,
             env: nil
@@ -253,6 +254,89 @@ final class ServiceLifecycleTests: XCTestCase {
         manager.register([action])
 
         XCTAssertEqual(manager.services.map(\.state), [.stopped])
+    }
+
+    // MARK: - keep_alive PID files
+
+    private func makePIDDirectory() throws -> String {
+        let dir = NSTemporaryDirectory() + "exmen-pids-" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: dir) }
+        return dir
+    }
+
+    // The first manager never runs handleAppWillTerminate, as in a crash.
+    func testServiceSurvivingCrashIsReconnectedNotStartedAgain() async throws {
+        let dir = try makePIDDirectory()
+        let action = makeServiceAction(command: "/bin/sleep", args: ["60"], autoStart: true, keepAlive: true)
+        let crashed = ServiceManager(pidDirectory: dir)
+        crashed.register([action])
+        crashed.startAutoStartServices()
+        let original = crashed.services[0]
+        let pid = try XCTUnwrap(original.pid)
+
+        let relaunched = ServiceManager(pidDirectory: dir)
+        relaunched.register([action])
+        relaunched.reconnectKeepAliveServices()
+        relaunched.startAutoStartServices()
+
+        XCTAssertEqual(relaunched.services[0].pid, pid)
+        XCTAssertNil(relaunched.services[0].terminalView, "must not launch a second process")
+
+        original.stop()
+        let stopped = await waitForState(original, timeout: 20) { $0 == .stopped }
+        XCTAssertTrue(stopped)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir + "/Test Service.pid"))
+    }
+
+    func testReusedPIDIsNotAdopted() throws {
+        let dir = try makePIDDirectory()
+        let file = dir + "/Test Service.pid"
+        try "\(getpid())\n1.0".write(toFile: file, atomically: true, encoding: .utf8)
+        let manager = ServiceManager(pidDirectory: dir)
+        manager.register([makeServiceAction(keepAlive: true)])
+
+        manager.reconnectKeepAliveServices()
+
+        XCTAssertEqual(manager.services[0].state, .stopped)
+        XCTAssertNil(manager.services[0].pid)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file))
+    }
+
+    func testPIDFileWithoutStartTimeStillReconnects() throws {
+        let dir = try makePIDDirectory()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        process.arguments = ["60"]
+        try process.run()
+        defer { process.terminate() }
+        try "\(process.processIdentifier)".write(toFile: dir + "/Test Service.pid", atomically: true, encoding: .utf8)
+        let manager = ServiceManager(pidDirectory: dir)
+        manager.register([makeServiceAction(keepAlive: true)])
+
+        manager.reconnectKeepAliveServices()
+
+        XCTAssertEqual(manager.services[0].pid, process.processIdentifier)
+    }
+
+    // MARK: - Duplicate names
+
+    func testDuplicateNameIsReportedAndRunningServiceSurvivesReload() throws {
+        let manager = ServiceManager(pidDirectory: try makePIDDirectory())
+        let actions = ["Dup", "dup"].map {
+            makeServiceAction(name: $0, command: "/bin/sleep", args: ["60"], autoStart: true)
+        }
+        manager.register(actions)
+        manager.startAutoStartServices()
+        let running = manager.services[0]
+        defer { running.stop() }
+
+        manager.register(actions)
+
+        XCTAssertEqual(manager.services.count, 1)
+        XCTAssertTrue(manager.services[0] === running)
+        XCTAssertEqual(running.state, .running)
+        XCTAssertEqual(manager.duplicateNames, ["dup"])
     }
 
     // MARK: - Working directory
