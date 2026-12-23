@@ -269,22 +269,18 @@ final class ServiceLifecycleTests: XCTestCase {
         XCTAssertFalse(ServiceManager.defaultPIDDirectory.contains(".config/exmen"))
     }
 
-    func testReconnectIgnoresCaseOfName() throws {
-        let dir = try makePIDDirectory()
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        process.arguments = ["60"]
-        try process.run()
-        defer { process.terminate() }
-        try "\(process.processIdentifier)".write(toFile: dir + "/Proxy.pid", atomically: true, encoding: .utf8)
-        let manager = ServiceManager(pidDirectory: dir)
-        manager.register([makeServiceAction(name: "proxy", autoStart: true, keepAlive: true)])
+    // Its process may be running unnoticed, so starting could duplicate it.
+    func testKeepAliveServiceIsReportedInsteadOfAutoStarted() throws {
+        let manager = ServiceManager(pidDirectory: try makePIDDirectory())
+        manager.register([
+            makeServiceAction(name: "Both", command: "/bin/sleep", args: ["30"], autoStart: true, keepAlive: true),
+            makeServiceAction(name: "Keep", command: "/bin/sleep", args: ["30"], keepAlive: true)
+        ])
 
-        manager.reconnectKeepAliveServices()
         manager.startAutoStartServices()
 
-        XCTAssertEqual(manager.services[0].pid, process.processIdentifier)
-        XCTAssertNil(manager.services[0].terminalView, "must not launch a second process")
+        XCTAssertEqual(manager.services.map(\.state), [.stopped, .stopped])
+        XCTAssertEqual(manager.autoStartConflicts.map(\.action.name), ["Both"])
     }
 
     // MARK: - Global config
