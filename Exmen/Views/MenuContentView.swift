@@ -32,9 +32,9 @@ struct MenuContentView: View {
         if let problem = serviceManager.autoStartProblem {
             warnings.append(problem)
         }
-        let conflicts = serviceManager.autoStartConflicts.map(\.action.name)
-        if !conflicts.isEmpty {
-            warnings.append("Not started automatically: \(conflicts.joined(separator: ", ")). auto_start does not work together with keep_alive yet.")
+        for service in serviceManager.services {
+            guard let problem = service.recordProblem else { continue }
+            warnings.append("Exmen cannot keep track of \(service.action.name), so it is not started automatically: \(problem)")
         }
         return warnings
     }

@@ -199,7 +199,8 @@ struct ExmenApp: App {
         ProcessInfo.processInfo.disableAutomaticTermination("Menu bar app must remain running")
         ProcessInfo.processInfo.disableSuddenTermination()
 
-        // Initialize the action service (also registers services with ServiceManager)
+        // Initialize the action service (also registers services with
+        // ServiceManager, reconnecting any that survived a previous quit)
         ActionService.shared.initialize()
 
         // The test bundle is hosted in this app and reads the real config, so a
@@ -208,8 +209,7 @@ struct ExmenApp: App {
         let isTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
 
         if !isTestHost {
-            // Reconnect to any keep_alive services that survived a previous app quit
-            ServiceManager.shared.reconnectKeepAliveServices()
+            ServiceManager.shared.removeDeadProcessRecords()
             DispatchQueue.main.async {
                 // Without the `disabled` list this could start a disabled service
                 guard ActionService.shared.lastError == nil else { return }
