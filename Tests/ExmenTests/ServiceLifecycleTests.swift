@@ -406,6 +406,20 @@ final class ServiceLifecycleTests: XCTestCase {
         XCTAssertNotNil(manager.services[0].recordProblem)
     }
 
+    // PID 1 is always there and never ours to signal.
+    func testProcessThatMayNotBeSignalledIsNeitherAdoptedNorForgotten() throws {
+        let dir = try makePIDDirectory()
+        try "1".write(toFile: dir + "/Test Service.pid", atomically: true, encoding: .utf8)
+        let manager = ServiceManager(pidDirectory: dir)
+        manager.register([sleeper(autoStart: true)])
+        manager.removeDeadProcessRecords()
+        manager.startAutoStartServices()
+
+        XCTAssertEqual(manager.services[0].state, .stopped)
+        XCTAssertNotNil(manager.services[0].recordProblem)
+        XCTAssertEqual(try records(in: dir), ["Test Service.pid"])
+    }
+
     func testSecondCopyRemembersItsOwnKeepAliveServiceOnQuit() throws {
         let dir = try makePIDDirectory()
         let first = ServiceManager(pidDirectory: dir)
