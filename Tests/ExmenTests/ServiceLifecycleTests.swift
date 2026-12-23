@@ -15,14 +15,17 @@ final class ServiceLifecycleTests: XCTestCase {
         command: String = "/bin/echo",
         args: [String]? = ["hello"],
         restart: RestartPolicy? = nil,
-        maxRestarts: Int? = nil
+        maxRestarts: Int? = nil,
+        autoStart: Bool? = nil,
+        keepAlive: Bool = false
     ) -> Action {
         let config = ServiceConfig(
             command: command,
             args: args,
             restart: restart,
             max_restarts: maxRestarts,
-            keep_alive: false,
+            keep_alive: keepAlive,
+            auto_start: autoStart,
             working_dir: nil,
             env: nil
         )
@@ -217,6 +220,167 @@ final class ServiceLifecycleTests: XCTestCase {
         XCTAssertEqual(service.id, originalId)
     }
 
+    // MARK: - Auto start
+
+    func testLaunchStartsOnlyAutoStartServices() {
+        let manager = ServiceManager()
+        manager.register([
+            makeServiceAction(name: "Auto", command: "/bin/sleep", args: ["30"], autoStart: true),
+            makeServiceAction(name: "Off", command: "/bin/sleep", args: ["30"], autoStart: false),
+            makeServiceAction(name: "Unset", command: "/bin/sleep", args: ["30"])
+        ])
+        defer { manager.services.forEach { $0.stop() } }
+
+        manager.startAutoStartServices()
+
+        XCTAssertEqual(manager.services.map(\.state), [.running, .stopped, .stopped])
+    }
+
+    func testAutoStartLeavesReconnectedServiceAlone() {
+        let manager = ServiceManager()
+        manager.register([makeServiceAction(command: "/bin/sleep", args: ["30"], autoStart: true)])
+        let service = manager.services[0]
+        service.state = .running
+
+        manager.startAutoStartServices()
+
+        XCTAssertNil(service.terminalView, "must not launch a second process")
+    }
+
+    func testReloadDoesNotStartAutoStartService() {
+        let manager = ServiceManager()
+        let action = makeServiceAction(autoStart: true)
+        manager.register([action])
+        manager.register([action])
+
+        XCTAssertEqual(manager.services.map(\.state), [.stopped])
+    }
+
+    // MARK: - keep_alive PID files
+
+    private func makePIDDirectory() throws -> String {
+        let dir = NSTemporaryDirectory() + "exmen-pids-" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: dir) }
+        return dir
+    }
+
+    func testTestRunsDoNotUseTheRealPIDDirectory() {
+        XCTAssertFalse(ServiceManager.defaultPIDDirectory.contains(".config/exmen"))
+    }
+
+    // Its process may be running unnoticed, so starting could duplicate it.
+    func testKeepAliveServiceIsReportedInsteadOfAutoStarted() throws {
+        let manager = ServiceManager(pidDirectory: try makePIDDirectory())
+        manager.register([
+            makeServiceAction(name: "Both", command: "/bin/sleep", args: ["30"], autoStart: true, keepAlive: true),
+            makeServiceAction(name: "Keep", command: "/bin/sleep", args: ["30"], keepAlive: true)
+        ])
+
+        manager.startAutoStartServices()
+
+        XCTAssertEqual(manager.services.map(\.state), [.stopped, .stopped])
+        XCTAssertEqual(manager.autoStartConflicts.map(\.action.name), ["Both"])
+    }
+
+    // MARK: - Second copy of Exmen
+
+    func testOnlyOneRunningCopyAutoStarts() async throws {
+        let dir = try makePIDDirectory()
+        let action = makeServiceAction(command: "/bin/sleep", args: ["30"], autoStart: true)
+        var first: ServiceManager? = ServiceManager(pidDirectory: dir)
+        first?.register([action])
+        first?.startAutoStartServices()
+        let running = try XCTUnwrap(first?.services[0])
+        XCTAssertEqual(running.state, .running)
+
+        let second = ServiceManager(pidDirectory: dir)
+        second.register([action])
+        second.startAutoStartServices()
+        XCTAssertEqual(second.services[0].state, .stopped)
+        XCTAssertEqual(second.autoStartProblem?.contains("Another copy"), true)
+
+        // The service is still running here: it must not hold the lock.
+        weak var released = first
+        first = nil
+        XCTAssertNil(released)
+        let third = ServiceManager(pidDirectory: dir)
+        third.register([action])
+        // A child just forked holds the lock too, until its exec closes it.
+        let deadline = Date().addingTimeInterval(5)
+        while third.services[0].state != .running, Date() < deadline {
+            third.startAutoStartServices()
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(third.services[0].state, .running)
+        XCTAssertEqual(running.state, .running)
+
+        running.stop()
+        third.services[0].stop()
+    }
+
+    func testNothingAutoStartsWhenLockCannotBeOpened() throws {
+        let dir = try makePIDDirectory()
+        try FileManager.default.createDirectory(atPath: dir + "/auto-start.lock", withIntermediateDirectories: true)
+        let manager = ServiceManager(pidDirectory: dir)
+        manager.register([makeServiceAction(command: "/bin/sleep", args: ["30"], autoStart: true)])
+
+        manager.startAutoStartServices()
+
+        XCTAssertEqual(manager.services[0].state, .stopped)
+        XCTAssertEqual(manager.autoStartProblem?.contains("cannot open"), true)
+    }
+
+    // MARK: - Global config
+
+    func testDisabledAndOrderIgnoreCaseForServicesAndTiesFollowFileName() throws {
+        let dir = try makePIDDirectory()
+        for (file, name) in [("c", "Third"), ("b", "Second"), ("a", "proxy"), ("d", "First")] {
+            try "name = \"\(name)\"\ntype = \"service\"\n[service]\ncommand = \"/bin/echo\"\n"
+                .write(toFile: dir + "/\(file).toml", atomically: true, encoding: .utf8)
+        }
+        let configs = ConfigLoader(configDirectory: dir).loadAllConfigs()
+
+        let arranged = ActionService.arrange(configs, globalConfig: GlobalConfig(order: ["FIRST"], disabled: ["Proxy"]))
+
+        XCTAssertEqual(arranged.map(\.name), ["First", "Second", "Third"])
+    }
+
+    func testBrokenGlobalConfigIsAnErrorButMissingOneIsNot() throws {
+        let dir = try makePIDDirectory()
+        let loader = ConfigLoader(configDirectory: dir + "/actions")
+        XCTAssertNil(try loader.loadGlobalConfig())
+
+        try "disabled = [".write(toFile: loader.globalConfigPath, atomically: true, encoding: .utf8)
+
+        XCTAssertThrowsError(try loader.loadGlobalConfig())
+
+        // A symlink to a file that is not there
+        try FileManager.default.removeItem(atPath: loader.globalConfigPath)
+        try FileManager.default.createSymbolicLink(atPath: loader.globalConfigPath, withDestinationPath: dir + "/gone.toml")
+        XCTAssertThrowsError(try loader.loadGlobalConfig())
+    }
+
+    // MARK: - Duplicate names
+
+    func testDuplicateNameIsReportedAndRunningServiceSurvivesReload() throws {
+        let manager = ServiceManager(pidDirectory: try makePIDDirectory())
+        let actions = ["Dup", "dup"].map {
+            makeServiceAction(name: $0, command: "/bin/sleep", args: ["60"], autoStart: true)
+        }
+        manager.register(actions)
+        manager.startAutoStartServices()
+        let running = manager.services[0]
+        defer { running.stop() }
+
+        manager.register(actions)
+
+        XCTAssertEqual(manager.services.count, 1)
+        XCTAssertTrue(manager.services[0] === running)
+        XCTAssertEqual(running.state, .running)
+        XCTAssertEqual(manager.duplicateNames, ["dup"])
+    }
+
     // MARK: - Working directory
 
     // A bundled .app runs with cwd `/`. Inheriting that meant any service
@@ -225,7 +389,7 @@ final class ServiceLifecycleTests: XCTestCase {
     func testWorkingDirDefaultsToHomeNotFilesystemRoot() {
         let config = ServiceConfig(
             command: "/bin/echo", args: nil, restart: nil,
-            max_restarts: nil, keep_alive: nil, working_dir: nil, env: nil
+            max_restarts: nil, keep_alive: nil, auto_start: nil, working_dir: nil, env: nil
         )
 
         XCTAssertEqual(config.resolvedWorkingDir, NSHomeDirectory())
@@ -235,7 +399,7 @@ final class ServiceLifecycleTests: XCTestCase {
     func testExplicitWorkingDirIsTildeExpanded() {
         let config = ServiceConfig(
             command: "/bin/echo", args: nil, restart: nil,
-            max_restarts: nil, keep_alive: nil, working_dir: "~/Documents", env: nil
+            max_restarts: nil, keep_alive: nil, auto_start: nil, working_dir: "~/Documents", env: nil
         )
 
         XCTAssertEqual(config.resolvedWorkingDir, NSHomeDirectory() + "/Documents")

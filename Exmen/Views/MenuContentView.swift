@@ -23,6 +23,22 @@ struct MenuContentView: View {
             + serviceManager.services.filter { $0.action.isHidden }.count
     }
 
+    private var configWarnings: [String] {
+        var warnings = [actionService.lastError].compactMap { $0 }
+        if !serviceManager.duplicateNames.isEmpty {
+            let names = serviceManager.duplicateNames.joined(separator: ", ")
+            warnings.append("Ignored duplicate service name: \(names). Rename it in its config file.")
+        }
+        if let problem = serviceManager.autoStartProblem {
+            warnings.append(problem)
+        }
+        let conflicts = serviceManager.autoStartConflicts.map(\.action.name)
+        if !conflicts.isEmpty {
+            warnings.append("Not started automatically: \(conflicts.joined(separator: ", ")). auto_start does not work together with keep_alive yet.")
+        }
+        return warnings
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // Header
@@ -44,6 +60,19 @@ struct MenuContentView: View {
             .padding()
 
             Divider()
+
+            // Outside the list, so they show even when every service is hidden.
+            ForEach(configWarnings, id: \.self) { warning in
+                Text(warning)
+                    .font(.caption2)
+                    .foregroundColor(.red)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(warning)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+            }
 
             // Actions list
             if actionService.isLoading {

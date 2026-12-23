@@ -15,7 +15,35 @@ class ServiceManager: ObservableObject {
 
     @Published var services: [ManagedService] = []
 
-    private init() {}
+    /// Service names declared by more than one config file. Only the first
+    /// declaration is registered; the menu shows the conflict.
+    @Published private(set) var duplicateNames: [String] = []
+
+    private let pidDirectory: String
+
+    /// App code uses `shared`; tests create isolated instances.
+    init(pidDirectory: String = ServiceManager.defaultPIDDirectory) {
+        self.pidDirectory = pidDirectory
+    }
+
+    deinit {
+        if autoStartLock >= 0 { close(autoStartLock) }
+    }
+
+    /// The test host loads the user's config, so under XCTest even `shared`
+    /// must stay away from the real PID files.
+    nonisolated static let defaultPIDDirectory: String = {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return NSTemporaryDirectory() + "exmen-test-host-\(getpid())"
+        }
+        return NSHomeDirectory() + "/.config/exmen/services"
+    }()
+
+    /// What makes two service names the same service. The CLI ignores case, so
+    /// everything else has to as well.
+    static func identity(_ name: String) -> String {
+        name.lowercased()
+    }
 
     // MARK: - Registration
 
@@ -23,24 +51,36 @@ class ServiceManager: ObservableObject {
     /// Running services whose config was NOT deleted are preserved.
     /// New services are added. Deleted services are removed (stopped first if running).
     func register(_ actions: [Action]) {
-        let serviceActions = actions.filter { $0.isService }
+        // Names identify services everywhere (reloads, CLI, PID files), so a
+        // second service with the same name could not be managed once running.
+        var seenNames = Set<String>()
+        var duplicates: [String] = []
+        let serviceActions = actions.filter { action in
+            guard action.isService else { return false }
+            guard seenNames.insert(Self.identity(action.name)).inserted else {
+                duplicates.append(action.name)
+                return false
+            }
+            return true
+        }
+        duplicateNames = duplicates
 
         // Build lookup by name for existing services
         var existingByName: [String: ManagedService] = [:]
         for svc in services {
-            existingByName[svc.action.name] = svc
+            existingByName[Self.identity(svc.action.name)] = svc
         }
 
         var updated: [ManagedService] = []
 
         for action in serviceActions {
-            if let existing = existingByName[action.name] {
+            if let existing = existingByName[Self.identity(action.name)] {
                 // Config reload: preserve running service, don't restart it,
                 // but adopt the reparsed config so edits take effect on the
                 // next start rather than being silently dropped.
                 existing.updateConfig(from: action)
                 updated.append(existing)
-                existingByName.removeValue(forKey: action.name)
+                existingByName.removeValue(forKey: Self.identity(action.name))
             } else {
                 // New service from config
                 updated.append(ManagedService(action: action))
@@ -123,8 +163,7 @@ class ServiceManager: ObservableObject {
 
     /// Call at app launch to reconnect to any still-running keep_alive services.
     func reconnectKeepAliveServices() {
-        let pidDir = pidDirectory()
-        guard let files = try? FileManager.default.contentsOfDirectory(atPath: pidDir) else { return }
+        guard let files = try? FileManager.default.contentsOfDirectory(atPath: pidDirectory) else { return }
 
         for file in files where file.hasSuffix(".pid") {
             let name = String(file.dropLast(4))
@@ -150,29 +189,61 @@ class ServiceManager: ObservableObject {
         }
     }
 
-    // MARK: - PID file helpers
-
-    private func pidDirectory() -> String {
-        let dir = (NSHomeDirectory() as NSString)
-            .appendingPathComponent(".config/exmen/services")
-        // Create if missing
-        try? FileManager.default.createDirectory(
-            atPath: dir,
-            withIntermediateDirectories: true,
-            attributes: nil
-        )
-        return dir
+    /// Services that ask for both auto_start and keep_alive. They are not
+    /// auto-started: their process may have outlived Exmen without a usable PID
+    /// file (after a crash, say), and starting would launch a second copy.
+    var autoStartConflicts: [ManagedService] {
+        services.filter {
+            guard let config = $0.action.serviceConfig else { return false }
+            return config.resolvedAutoStart && config.resolvedKeepAlive
+        }
     }
 
+    /// Why no service was auto-started at launch. Nil if auto-start ran.
+    @Published private(set) var autoStartProblem: String?
+
+    /// Held until this process ends, so that a second copy of Exmen (a
+    /// development build, say) does not start every service again.
+    private var autoStartLock: Int32 = -1
+
+    /// Returns why the lock could not be taken, or nil once it is held.
+    private func acquireAutoStartLock() -> String? {
+        guard autoStartLock < 0 else { return nil }
+        try? FileManager.default.createDirectory(atPath: pidDirectory, withIntermediateDirectories: true)
+        let path = (pidDirectory as NSString).appendingPathComponent("auto-start.lock")
+        // O_CLOEXEC: services must not inherit the lock and outlive us with it.
+        autoStartLock = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_EXLOCK | O_NONBLOCK, 0o600)
+        guard autoStartLock < 0 else { return nil }
+        let error = errno
+        return error == EWOULDBLOCK
+            ? "Another copy of Exmen is running, so auto_start is off in this one."
+            : "auto_start is off: cannot open \(path) (\(String(cString: strerror(error))))."
+    }
+
+    /// Call once at app launch. Not called on config reload: a service the
+    /// user stopped stays stopped.
+    func startAutoStartServices() {
+        autoStartProblem = acquireAutoStartLock()
+        guard autoStartProblem == nil else { return }
+        let conflicts = autoStartConflicts
+        for service in services
+        where service.state == .stopped
+            && service.action.serviceConfig?.resolvedAutoStart == true
+            && !conflicts.contains(where: { $0 === service }) {
+            start(service)
+        }
+    }
+
+    // MARK: - PID file helpers
+
     private func writePIDFile(name: String, pid: Int32) {
-        let dir = pidDirectory()
-        let path = (dir as NSString).appendingPathComponent("\(name).pid")
+        try? FileManager.default.createDirectory(atPath: pidDirectory, withIntermediateDirectories: true)
+        let path = (pidDirectory as NSString).appendingPathComponent("\(name).pid")
         try? String(pid).write(toFile: path, atomically: true, encoding: .utf8)
     }
 
     private func readPIDFile(name: String) -> Int32? {
-        let dir = pidDirectory()
-        let path = (dir as NSString).appendingPathComponent("\(name).pid")
+        let path = (pidDirectory as NSString).appendingPathComponent("\(name).pid")
         guard let content = try? String(contentsOfFile: path, encoding: .utf8),
               let pid = Int32(content.trimmingCharacters(in: .whitespacesAndNewlines)),
               // Reject 0 and negatives: both address process groups in kill(2).
@@ -183,8 +254,7 @@ class ServiceManager: ObservableObject {
     }
 
     private func deletePIDFile(name: String) {
-        let dir = pidDirectory()
-        let path = (dir as NSString).appendingPathComponent("\(name).pid")
+        let path = (pidDirectory as NSString).appendingPathComponent("\(name).pid")
         try? FileManager.default.removeItem(atPath: path)
     }
 }

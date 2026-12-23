@@ -164,7 +164,7 @@ Exmen can manage long-running processes (dev servers, proxies, daemons) directly
 
 ### Defining a Service
 
-Create a TOML file in `~/.config/exmen/actions/` with `type = "service"` and a `[service]` block instead of `[script]`:
+Create a TOML file in `~/.config/exmen/actions/` with `type = "service"` and a `[service]` block instead of `[script]`. Give each service a unique `name` (upper and lower case count as the same); a repeated name is ignored and flagged in the menu.
 
 ```toml
 name = "Playwright Proxy"
@@ -204,6 +204,15 @@ Restarts use exponential backoff (1s, 2s, 4s, ... up to 30s) and stop after `max
 ### Keep Alive
 
 When `keep_alive = true`, the service process continues running after Exmen quits. On next launch, Exmen reconnects to the running process and resumes monitoring its status.
+### Auto Start
+
+When `auto_start = true`, Exmen starts the service each time the app launches. Editing the config does not start a service, so one you stopped stays stopped until the next launch.
+
+`auto_start` does not work together with `keep_alive` yet: Exmen leaves such a service stopped at launch and says so in the menu.
+
+If a second copy of Exmen is opened, only the first one auto-starts services.
+
+If `config.toml` cannot be read, `auto_start` is off for that launch, because Exmen then does not know which services are disabled.
 
 ## Conditional Visibility
 
@@ -320,6 +329,7 @@ disabled = [
 | `service.restart` | string | No | `"never"`, `"on-failure"`, or `"always"` (default: `"never"`) |
 | `service.max_restarts` | int | No | Max restart attempts before "crashed" state (default: 3) |
 | `service.keep_alive` | bool | No | Keep process running after Exmen quits (default: false) |
+| `service.auto_start` | bool | No | Start the service when Exmen launches; not together with `keep_alive` (default: false) |
 
 ## Project Structure
 

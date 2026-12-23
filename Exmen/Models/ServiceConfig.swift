@@ -20,6 +20,7 @@ struct ServiceConfig: Codable {
     let restart: RestartPolicy?
     let max_restarts: Int?
     let keep_alive: Bool?
+    let auto_start: Bool?
     let working_dir: String?
     let env: [String: String]?
 
@@ -31,6 +32,9 @@ struct ServiceConfig: Codable {
 
     /// Whether the service should continue running after Exmen quits (default: false)
     var resolvedKeepAlive: Bool { keep_alive ?? false }
+
+    /// Whether Exmen starts the service when the app launches (default: false)
+    var resolvedAutoStart: Bool { auto_start ?? false }
 
     /// Resolved working directory with tilde expansion.
     ///
