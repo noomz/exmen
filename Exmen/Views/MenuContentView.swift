@@ -29,6 +29,13 @@ struct MenuContentView: View {
             let names = serviceManager.duplicateNames.joined(separator: ", ")
             warnings.append("Ignored duplicate service name: \(names). Rename it in its config file.")
         }
+        if let problem = serviceManager.autoStartProblem {
+            warnings.append(problem)
+        }
+        for service in serviceManager.services {
+            guard let problem = service.recordProblem else { continue }
+            warnings.append("\(service.action.name) may already be running outside Exmen: \(problem)")
+        }
         return warnings
     }
 
@@ -59,7 +66,9 @@ struct MenuContentView: View {
                 Text(warning)
                     .font(.caption2)
                     .foregroundColor(.red)
+                    .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
+                    .help(warning)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
