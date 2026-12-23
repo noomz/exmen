@@ -23,6 +23,15 @@ struct MenuContentView: View {
             + serviceManager.services.filter { $0.action.isHidden }.count
     }
 
+    private var configWarnings: [String] {
+        var warnings = [actionService.lastError].compactMap { $0 }
+        if !serviceManager.duplicateNames.isEmpty {
+            let names = serviceManager.duplicateNames.joined(separator: ", ")
+            warnings.append("Ignored duplicate service name: \(names). Rename it in its config file.")
+        }
+        return warnings
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // Header
@@ -45,9 +54,9 @@ struct MenuContentView: View {
 
             Divider()
 
-            // Outside the list, so it shows even when every service is hidden.
-            if !serviceManager.duplicateNames.isEmpty {
-                Text("Ignored duplicate service name: \(serviceManager.duplicateNames.joined(separator: ", ")). Rename it in its config file.")
+            // Outside the list, so they show even when every service is hidden.
+            ForEach(configWarnings, id: \.self) { warning in
+                Text(warning)
                     .font(.caption2)
                     .foregroundColor(.red)
                     .fixedSize(horizontal: false, vertical: true)

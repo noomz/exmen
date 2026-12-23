@@ -74,20 +74,12 @@ class ConfigLoader {
         }
     }
 
-    /// Load global config from config.toml
-    func loadGlobalConfig() -> GlobalConfig? {
-        guard let data = FileManager.default.contents(atPath: globalConfigPath),
-              let content = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-
-        do {
-            let decoder = TOMLDecoder()
-            return try decoder.decode(GlobalConfig.self, from: content)
-        } catch {
-            print("Failed to parse global config at \(globalConfigPath): \(error)")
-            return nil
-        }
+    /// Load global config from config.toml. Nil if there is none; throws if it
+    /// cannot be read, because its `disabled` list is then unknown.
+    func loadGlobalConfig() throws -> GlobalConfig? {
+        guard FileManager.default.fileExists(atPath: globalConfigPath) else { return nil }
+        let content = try String(contentsOfFile: globalConfigPath, encoding: .utf8)
+        return try TOMLDecoder().decode(GlobalConfig.self, from: content)
     }
 
     /// Ensure config directory exists, create if needed
