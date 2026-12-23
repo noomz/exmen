@@ -283,6 +283,42 @@ final class ServiceLifecycleTests: XCTestCase {
         XCTAssertEqual(manager.autoStartConflicts.map(\.action.name), ["Both"])
     }
 
+    // MARK: - Second copy of Exmen
+
+    func testOnlyOneRunningCopyAutoStarts() async throws {
+        let dir = try makePIDDirectory()
+        let action = makeServiceAction(command: "/bin/sleep", args: ["30"], autoStart: true)
+        var first: ServiceManager? = ServiceManager(pidDirectory: dir)
+        first?.register([action])
+        first?.startAutoStartServices()
+        let running = try XCTUnwrap(first?.services[0])
+        XCTAssertEqual(running.state, .running)
+
+        let second = ServiceManager(pidDirectory: dir)
+        second.register([action])
+        second.startAutoStartServices()
+        XCTAssertEqual(second.services[0].state, .stopped)
+        XCTAssertTrue(second.isAutoStartHeldElsewhere)
+
+        // The service is still running here: it must not hold the lock.
+        weak var released = first
+        first = nil
+        XCTAssertNil(released)
+        let third = ServiceManager(pidDirectory: dir)
+        third.register([action])
+        // A child just forked holds the lock too, until its exec closes it.
+        let deadline = Date().addingTimeInterval(5)
+        while third.services[0].state != .running, Date() < deadline {
+            third.startAutoStartServices()
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(third.services[0].state, .running)
+        XCTAssertEqual(running.state, .running)
+
+        running.stop()
+        third.services[0].stop()
+    }
+
     // MARK: - Global config
 
     func testDisabledAndOrderIgnoreCaseForServicesAndTiesFollowFileName() throws {

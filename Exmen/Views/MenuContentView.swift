@@ -29,6 +29,9 @@ struct MenuContentView: View {
             let names = serviceManager.duplicateNames.joined(separator: ", ")
             warnings.append("Ignored duplicate service name: \(names). Rename it in its config file.")
         }
+        if serviceManager.isAutoStartHeldElsewhere {
+            warnings.append("Another copy of Exmen is running, so auto_start is off in this one.")
+        }
         let conflicts = serviceManager.autoStartConflicts.map(\.action.name)
         if !conflicts.isEmpty {
             warnings.append("Not started automatically: \(conflicts.joined(separator: ", ")). auto_start does not work together with keep_alive yet.")
@@ -63,7 +66,9 @@ struct MenuContentView: View {
                 Text(warning)
                     .font(.caption2)
                     .foregroundColor(.red)
+                    .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
+                    .help(warning)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
