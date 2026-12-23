@@ -15,7 +15,8 @@ class ServiceManager: ObservableObject {
 
     @Published var services: [ManagedService] = []
 
-    private init() {}
+    /// App code uses `shared`; tests create isolated instances.
+    init() {}
 
     // MARK: - Registration
 
@@ -147,6 +148,16 @@ class ServiceManager: ObservableObject {
                 // Process dead — clean up stale PID file
                 deletePIDFile(name: name)
             }
+        }
+    }
+
+    /// Call once at app launch, after `reconnectKeepAliveServices()`, so a
+    /// keep_alive service that survived the last quit is not started twice.
+    /// Not called on config reload: a service the user stopped stays stopped.
+    func startAutoStartServices() {
+        for service in services
+        where service.state == .stopped && service.action.serviceConfig?.resolvedAutoStart == true {
+            start(service)
         }
     }
 
